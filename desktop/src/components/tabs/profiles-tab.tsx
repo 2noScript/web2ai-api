@@ -22,6 +22,7 @@ export interface Profile {
   token?: string | null;
   cookie?: string | null;
   is_active: boolean;
+  needs_reauth?: boolean;
   total_requests: number;
   created_at: string;
   updated_at?: string;
@@ -205,11 +206,15 @@ export function ProfilesTab({
                       </TableCell>
                       <TableCell className="font-mono text-xs">{p.total_requests}</TableCell>
                       <TableCell>
-                        <Switch
-                          size="sm"
-                          checked={p.is_active}
-                          onCheckedChange={() => onToggleActive(p)}
-                        />
+                        {p.needs_reauth ? (
+                          <Badge variant="outline">Update credentials</Badge>
+                        ) : (
+                          <Switch
+                            size="sm"
+                            checked={p.is_active}
+                            onCheckedChange={() => onToggleActive(p)}
+                          />
+                        )}
                       </TableCell>
                       <TableCell className="text-right">
                         <div className="inline-flex items-center gap-1">

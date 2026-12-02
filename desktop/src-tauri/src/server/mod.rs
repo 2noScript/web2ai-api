@@ -332,6 +332,7 @@ async fn openapi_handler() -> impl IntoResponse {
                     "parameters": [
                         {
                             "name": "X-Session-Id",
+                            "description": "Conversation identifier scoped to the API key.",
                             "in": "header",
                             "required": false,
                             "schema": { "type": "string" }
@@ -353,6 +354,10 @@ async fn openapi_handler() -> impl IntoResponse {
                             "text/event-stream": {"schema": {"type": "string"}, "example": "data: {\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"}
                         }},
                         "400": {"description": "Invalid or unsupported tool configuration", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/OpenAIError"}}}},
+                        "403": {"description": "Upstream denied access", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/OpenAIError"}}}},
+                        "429": {"description": "Upstream rate limit or active cooldown", "headers": {
+                            "Retry-After": {"description": "Seconds before retrying", "schema": {"type": "integer", "minimum": 0}}
+                        }, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/OpenAIError"}}}},
                         "502": {"description": "Upstream failure or invalid tool output after one correction attempt", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/OpenAIError"}}}}
                     }
                 }
@@ -891,6 +896,20 @@ async fn unified_chat_completions_handler(
         .await
 }
 
+fn chat_error_response(error: crate::chat_service::ChatServiceError) -> Response {
+    let status = StatusCode::from_u16(error.status).unwrap_or(StatusCode::BAD_GATEWAY);
+    let mut response = (status, Json(error.to_json())).into_response();
+    if let Some(wait) = error.retry_after {
+        let seconds = wait
+            .as_secs()
+            .saturating_add(u64::from(wait.subsec_nanos() != 0));
+        if let Ok(value) = HeaderValue::from_str(&seconds.to_string()) {
+            response.headers_mut().insert(header::RETRY_AFTER, value);
+        }
+    }
+    response
+}
+
 async fn run_chat_completions(
     state: AppState,
     provider: String,
@@ -954,18 +973,23 @@ async fn run_chat_completions(
         return (StatusCode::BAD_REQUEST, Json(error.to_json())).into_response();
     }
 
-    let api_key_hash = Some(Database::get_api_key_hash(&effective_key));
+    let api_key_hash = Database::get_api_key_hash(&effective_key);
     let header_sid = headers.get("x-session-id").and_then(|v| v.to_str().ok());
     let session_id = state.session_manager.resolve_session_id(header_sid);
-    let session_lock = state.session_manager.get_lock(&session_id);
-    let _guard = session_lock.lock().await;
+    let session_lock = state.session_manager.get_lock(&api_key_hash, &session_id);
+    let session_guard = Arc::new(session_lock.lock_owned().await);
 
-    let mut session_data = state
-        .db
-        .get_session_data(&session_id)
-        .ok()
-        .flatten()
-        .unwrap_or_default();
+    let mut session_data = match state.db.get_session_data(&session_id, Some(&api_key_hash)) {
+        Ok(data) => data.unwrap_or_default(),
+        Err(error) => {
+            return chat_error_response(crate::chat_service::ChatServiceError::new(
+                500,
+                error.to_string(),
+                "server_error",
+                "db_error",
+            ));
+        }
+    };
 
     let model_label = format!("{provider}:{}", request.model);
     let started_at = Instant::now();
@@ -979,8 +1003,9 @@ async fn run_chat_completions(
             provider,
             request,
             session_id.clone(),
-            api_key_hash,
+            Some(api_key_hash),
             session_data,
+            session_guard.clone(),
         )
         .await
         {
@@ -988,6 +1013,8 @@ async fn run_chat_completions(
                 let state_for_stream = state.clone();
                 let model_for_stream = model_label.clone();
                 let sse_stream = rx_stream.map(move |raw_sse| {
+                    // Keep same-session requests serialized until this response body is closed.
+                    let _keep_session_locked = &session_guard;
                     let payload = raw_sse
                         .strip_prefix("data: ")
                         .unwrap_or(&raw_sse)
@@ -1035,8 +1062,7 @@ async fn run_chat_completions(
                         error: Some(err.message.clone()),
                     },
                 );
-                let status = StatusCode::from_u16(err.status).unwrap_or(StatusCode::BAD_GATEWAY);
-                (status, Json(err.to_json())).into_response()
+                chat_error_response(err)
             }
         }
     } else {
@@ -1054,7 +1080,7 @@ async fn run_chat_completions(
                 if let Err(error) =
                     state
                         .db
-                        .save_session_data(&session_id, &session_data, api_key_hash.as_deref())
+                        .save_session_data(&session_id, &session_data, Some(&api_key_hash))
                 {
                     let error = crate::chat_service::ChatServiceError::new(
                         500,
@@ -1102,8 +1128,7 @@ async fn run_chat_completions(
                         error: Some(err.message.clone()),
                     },
                 );
-                let status = StatusCode::from_u16(err.status).unwrap_or(StatusCode::BAD_GATEWAY);
-                (status, Json(err.to_json())).into_response()
+                chat_error_response(err)
             }
         }
     }
@@ -1737,7 +1762,13 @@ mod tests {
         assert!(prompts[0].contains("[STRICT OUTPUT CONTRACT — JSON OBJECT ONLY]"));
 
         // Verify SQLite virtual session history was NOT polluted by the invisible prompt wrapper
-        let saved = db.get_session_data("sess_clean_hist").unwrap().unwrap();
+        let saved = db
+            .get_session_data(
+                "sess_clean_hist",
+                Some(&Database::get_api_key_hash(&api_key)),
+            )
+            .unwrap()
+            .unwrap();
         let hist = saved["history"].as_array().unwrap();
         assert_eq!(hist.len(), 2);
         assert_eq!(hist[0]["content"], "Extract Alice");
@@ -1861,7 +1892,13 @@ mod tests {
             .unwrap();
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["error"]["code"], "invalid_json_output");
-        assert!(db.get_session_data("sess_fail_hist").unwrap().is_none());
+        assert!(db
+            .get_session_data(
+                "sess_fail_hist",
+                Some(&Database::get_api_key_hash(&api_key))
+            )
+            .unwrap()
+            .is_none());
 
         let _ = std::fs::remove_file(tmp);
     }
@@ -1978,7 +2015,13 @@ mod tests {
             serde_json::json!({ "city": "Hanoi", "pop": 8500000 })
         );
 
-        let saved = db.get_session_data("sess_stream_json").unwrap().unwrap();
+        let saved = db
+            .get_session_data(
+                "sess_stream_json",
+                Some(&Database::get_api_key_hash(&api_key)),
+            )
+            .unwrap()
+            .unwrap();
         assert_eq!(saved["deepseek_chat_session_id"], "ds_stream_1");
         assert_eq!(saved["history"][1]["content"], content_acc);
 
@@ -2289,10 +2332,11 @@ mod tests {
             ) -> Result<crate::openai::ChatCompletionResponse, crate::providers::ProviderError>
             {
                 if credentials.token.as_deref() == Some("tok_spam") {
-                    return Err(crate::providers::ProviderError::Other(
-                        r#"create_chat_session error: {"code":40003,"data":null,"msg":"INVALID_TOKEN"}"#
-                            .to_string(),
-                    ));
+                    return Err(crate::providers::ProviderError::RateLimited {
+                        code: 40003,
+                        retry_after: None,
+                        scope: crate::providers::RateLimitScope::Profile,
+                    });
                 }
                 Ok(crate::openai::ChatCompletionResponse::simple(
                     request.model.clone(),
@@ -2386,4 +2430,5 @@ mod tests {
         let _ = std::fs::remove_file(tmp);
     }
     include!("tool_contract_tests.rs");
+    include!("session_failover_tests.rs");
 }

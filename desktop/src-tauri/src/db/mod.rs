@@ -14,18 +14,19 @@ use thiserror::Error;
 type HmacSha256 = Hmac<Sha256>;
 
 diesel::table! {
-    sessions (session_id) {
+    sessions (api_key_hash, session_id) {
         session_id -> Text,
         data -> Text,
         last_used -> Double,
-        api_key_hash -> Nullable<Text>,
+        api_key_hash -> Text,
         created_at -> Double,
     }
 }
 
 diesel::table! {
-    assistant_cache (hash_key) {
+    assistant_cache (api_key_hash, hash_key) {
         hash_key -> Text,
+        api_key_hash -> Text,
         session_id -> Text,
         last_used -> Double,
     }
@@ -40,6 +41,8 @@ diesel::table! {
         token -> Nullable<Text>,
         cookie -> Nullable<Text>,
         is_active -> Integer,
+        needs_reauth -> Integer,
+        credential_version -> Text,
         total_requests -> Integer,
         request_counts -> Text,
         created_at -> Text,
@@ -118,6 +121,8 @@ struct ProfileRow {
     token: Option<String>,
     cookie: Option<String>,
     is_active: i32,
+    needs_reauth: i32,
+    credential_version: String,
     total_requests: i32,
     request_counts: String,
     created_at: String,
@@ -148,6 +153,10 @@ pub struct Profile {
     pub token: Option<String>,
     pub cookie: Option<String>,
     pub is_active: bool,
+    #[serde(default)]
+    pub needs_reauth: bool,
+    #[serde(skip)]
+    pub credential_version: String,
     pub total_requests: i32,
     pub request_counts: HashMap<String, HashMap<String, i64>>,
     pub created_at: String,
@@ -163,7 +172,9 @@ impl From<ProfileRow> for Profile {
             name: row.name,
             token: row.token,
             cookie: row.cookie,
-            is_active: row.is_active != 0,
+            is_active: row.is_active != 0 && row.needs_reauth == 0,
+            needs_reauth: row.needs_reauth != 0,
+            credential_version: row.credential_version,
             total_requests: row.total_requests,
             request_counts,
             created_at: row.created_at,
@@ -276,6 +287,8 @@ impl Database {
                 token TEXT,
                 cookie TEXT,
                 is_active INTEGER NOT NULL DEFAULT 1,
+                needs_reauth INTEGER NOT NULL DEFAULT 0,
+                credential_version TEXT NOT NULL DEFAULT '',
                 total_requests INTEGER NOT NULL DEFAULT 0,
                 request_counts TEXT NOT NULL DEFAULT '{}',
                 created_at TEXT NOT NULL,
@@ -329,8 +342,81 @@ impl Database {
             ",
         )?;
 
+        Self::migrate_session_ownership(&mut conn)?;
+        conn.immediate_transaction(|conn| -> Result<(), DbError> {
+            #[derive(QueryableByName)]
+            struct ColumnCount {
+                #[diesel(sql_type = diesel::sql_types::BigInt)]
+                count: i64,
+            }
+            let columns = diesel::sql_query(
+                "SELECT COUNT(*) AS count FROM pragma_table_info('profiles')
+                WHERE name IN ('needs_reauth', 'credential_version')",
+            )
+            .get_result::<ColumnCount>(conn)?;
+            if columns.count == 0 {
+                conn.batch_execute(
+                    "ALTER TABLE profiles ADD COLUMN needs_reauth INTEGER NOT NULL DEFAULT 0;
+                     ALTER TABLE profiles ADD COLUMN credential_version TEXT NOT NULL DEFAULT '';",
+                )?;
+            }
+            Ok(())
+        })?;
+
         Ok(Self {
             conn: Mutex::new(conn),
+        })
+    }
+
+    fn migrate_session_ownership(conn: &mut SqliteConnection) -> Result<(), DbError> {
+        #[derive(QueryableByName)]
+        struct PrimaryKeyPosition {
+            #[diesel(sql_type = diesel::sql_types::Integer)]
+            pk: i32,
+        }
+
+        conn.immediate_transaction(|conn| {
+            let owner = diesel::sql_query(
+                "SELECT pk FROM pragma_table_info('sessions') WHERE name = 'api_key_hash'",
+            )
+            .get_result::<PrimaryKeyPosition>(conn)?;
+            if owner.pk != 0 {
+                return Ok(());
+            }
+
+            conn.batch_execute(
+                "CREATE TABLE sessions_owned (
+                    session_id TEXT NOT NULL,
+                    data TEXT NOT NULL DEFAULT '{}',
+                    last_used REAL NOT NULL,
+                    api_key_hash TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    PRIMARY KEY (api_key_hash, session_id)
+                );
+                INSERT INTO sessions_owned
+                    SELECT session_id, data, last_used, COALESCE(api_key_hash, ''), created_at
+                    FROM sessions;
+                CREATE TABLE assistant_cache_owned (
+                    hash_key TEXT NOT NULL,
+                    api_key_hash TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    last_used REAL NOT NULL,
+                    PRIMARY KEY (api_key_hash, hash_key),
+                    FOREIGN KEY (api_key_hash, session_id)
+                        REFERENCES sessions_owned(api_key_hash, session_id) ON DELETE CASCADE
+                );
+                INSERT INTO assistant_cache_owned
+                    SELECT cache.hash_key, session.api_key_hash, cache.session_id, cache.last_used
+                    FROM assistant_cache cache JOIN sessions_owned session USING (session_id);
+                DROP TABLE assistant_cache;
+                DROP TABLE sessions;
+                ALTER TABLE sessions_owned RENAME TO sessions;
+                ALTER TABLE assistant_cache_owned RENAME TO assistant_cache;
+                CREATE INDEX idx_sessions_last_used ON sessions(last_used);
+                CREATE INDEX idx_sessions_api_key_hash ON sessions(api_key_hash);
+                CREATE INDEX idx_assistant_cache_last_used ON assistant_cache(last_used);",
+            )?;
+            Ok(())
         })
     }
 
@@ -363,12 +449,20 @@ impl Database {
         Ok(row.map(Profile::from))
     }
 
-    pub fn deactivate_profile(&self, id: &str) -> Result<(), DbError> {
+    pub fn mark_profile_needs_reauth(
+        &self,
+        id: &str,
+        credential_version: &str,
+    ) -> Result<(), DbError> {
         let mut conn = self.conn.lock().map_err(|_| DbError::Lock)?;
         let now = Utc::now().to_rfc3339();
-        diesel::update(profiles::table.find(id))
-            .set((profiles::is_active.eq(0), profiles::updated_at.eq(&now)))
-            .execute(&mut *conn)?;
+        diesel::update(
+            profiles::table
+                .find(id)
+                .filter(profiles::credential_version.eq(credential_version)),
+        )
+        .set((profiles::needs_reauth.eq(1), profiles::updated_at.eq(&now)))
+        .execute(&mut *conn)?;
         Ok(())
     }
 
@@ -406,7 +500,11 @@ impl Database {
         let mut conn = self.conn.lock().map_err(|_| DbError::Lock)?;
         let now = Utc::now().to_rfc3339();
         let id = uuid::Uuid::new_v4().to_string();
-        let is_active = if input.is_active.unwrap_or(true) { 1 } else { 0 };
+        let is_active = if input.is_active.unwrap_or(true) {
+            1
+        } else {
+            0
+        };
 
         let row = NewProfileRow {
             id: &id,
@@ -441,8 +539,22 @@ impl Database {
 
         let now = Utc::now().to_rfc3339();
         let name = input.name.unwrap_or(existing.name);
-        let token = input.token.or(existing.token);
-        let cookie = input.cookie.or(existing.cookie);
+        let token = input.token.or(existing.token.clone());
+        let cookie = input.cookie.or(existing.cookie.clone());
+        let (old_secret, new_secret) = match existing.provider_type.as_str() {
+            "deepseek" => (existing.token.as_deref(), token.as_deref()),
+            _ => (existing.cookie.as_deref(), cookie.as_deref()),
+        };
+        let (needs_reauth, credential_version) = if old_secret != new_secret {
+            let needs_reauth = if new_secret.is_some_and(|secret| !secret.trim().is_empty()) {
+                0
+            } else {
+                existing.needs_reauth
+            };
+            (needs_reauth, uuid::Uuid::new_v4().to_string())
+        } else {
+            (existing.needs_reauth, existing.credential_version)
+        };
         let is_active = input
             .is_active
             .map(|v| if v { 1 } else { 0 })
@@ -454,6 +566,8 @@ impl Database {
                 profiles::token.eq(&token),
                 profiles::cookie.eq(&cookie),
                 profiles::is_active.eq(is_active),
+                profiles::needs_reauth.eq(needs_reauth),
+                profiles::credential_version.eq(&credential_version),
                 profiles::updated_at.eq(&now),
             ))
             .execute(&mut *conn)?;
@@ -615,10 +729,11 @@ impl Database {
     pub fn get_session_data(
         &self,
         session_id: &str,
+        api_key_hash: Option<&str>,
     ) -> Result<Option<serde_json::Map<String, serde_json::Value>>, DbError> {
         let mut conn = self.conn.lock().map_err(|_| DbError::Lock)?;
         let raw = sessions::table
-            .find(session_id)
+            .find((api_key_hash.unwrap_or_default(), session_id))
             .select(sessions::data)
             .first::<String>(&mut *conn)
             .optional()?;
@@ -634,21 +749,17 @@ impl Database {
         let mut conn = self.conn.lock().map_err(|_| DbError::Lock)?;
         let now = Utc::now().timestamp_millis() as f64 / 1000.0;
         let data_str = serde_json::to_string(data).unwrap_or_else(|_| "{}".to_string());
-        let existing_created = sessions::table
-            .find(session_id)
-            .select(sessions::created_at)
-            .first::<f64>(&mut *conn)
-            .optional()?;
-        let created_at = existing_created.unwrap_or(now);
-
-        diesel::replace_into(sessions::table)
+        diesel::insert_into(sessions::table)
             .values((
                 sessions::session_id.eq(session_id),
                 sessions::data.eq(&data_str),
                 sessions::last_used.eq(now),
-                sessions::api_key_hash.eq(api_key_hash),
-                sessions::created_at.eq(created_at),
+                sessions::api_key_hash.eq(api_key_hash.unwrap_or_default()),
+                sessions::created_at.eq(now),
             ))
+            .on_conflict((sessions::api_key_hash, sessions::session_id))
+            .do_update()
+            .set((sessions::data.eq(&data_str), sessions::last_used.eq(now)))
             .execute(&mut *conn)?;
         Ok(())
     }
@@ -664,22 +775,32 @@ impl Database {
         Ok(deleted)
     }
 
-    pub fn lookup_assistant_hash(&self, hash_key: &str) -> Result<Option<String>, DbError> {
+    pub fn lookup_assistant_hash(
+        &self,
+        hash_key: &str,
+        api_key_hash: &str,
+    ) -> Result<Option<String>, DbError> {
         let mut conn = self.conn.lock().map_err(|_| DbError::Lock)?;
         let sid = assistant_cache::table
-            .find(hash_key)
+            .find((api_key_hash, hash_key))
             .select(assistant_cache::session_id)
             .first::<String>(&mut *conn)
             .optional()?;
         Ok(sid)
     }
 
-    pub fn save_assistant_hash(&self, hash_key: &str, session_id: &str) -> Result<(), DbError> {
+    pub fn save_assistant_hash(
+        &self,
+        hash_key: &str,
+        session_id: &str,
+        api_key_hash: &str,
+    ) -> Result<(), DbError> {
         let mut conn = self.conn.lock().map_err(|_| DbError::Lock)?;
         let now = Utc::now().timestamp_millis() as f64 / 1000.0;
         diesel::replace_into(assistant_cache::table)
             .values((
                 assistant_cache::hash_key.eq(hash_key),
+                assistant_cache::api_key_hash.eq(api_key_hash),
                 assistant_cache::session_id.eq(session_id),
                 assistant_cache::last_used.eq(now),
             ))
@@ -1091,16 +1212,17 @@ impl Database {
         Ok(())
     }
 
-    fn prune_sessions_locked(conn: &mut SqliteConnection, max_sessions: i64) -> Result<(), DbError> {
-        let excess_api_sids: Vec<String> = sessions::table
-            .order(sessions::last_used.desc())
-            .offset(max_sessions)
-            .select(sessions::session_id)
-            .load::<String>(conn)?;
-        if !excess_api_sids.is_empty() {
-            diesel::delete(sessions::table.filter(sessions::session_id.eq_any(&excess_api_sids)))
-                .execute(conn)?;
-        }
+    fn prune_sessions_locked(
+        conn: &mut SqliteConnection,
+        max_sessions: i64,
+    ) -> Result<(), DbError> {
+        diesel::sql_query(
+            "DELETE FROM sessions WHERE rowid IN (
+                SELECT rowid FROM sessions ORDER BY last_used DESC LIMIT -1 OFFSET ?
+            )",
+        )
+        .bind::<diesel::sql_types::BigInt, _>(max_sessions)
+        .execute(conn)?;
 
         let excess_pet_sids: Vec<String> = pet_sessions::table
             .order(pet_sessions::updated_at.desc())
@@ -1215,4 +1337,67 @@ pub struct CacheStats {
     pub api_sessions_count: i64,
     pub pet_sessions_count: i64,
     pub logs_count: i64,
+}
+
+#[cfg(test)]
+mod session_migration_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_session_migration_keeps_owned_history_and_quarantines_unowned_rows() {
+        let tmp = std::env::temp_dir().join(format!(
+            "web2ai_session_migrate_{}.db",
+            uuid::Uuid::new_v4()
+        ));
+        {
+            let mut conn = SqliteConnection::establish(tmp.to_str().unwrap()).unwrap();
+            conn.batch_execute(
+                "CREATE TABLE sessions (
+                    session_id TEXT PRIMARY KEY, data TEXT NOT NULL,
+                    last_used REAL NOT NULL, api_key_hash TEXT, created_at REAL NOT NULL
+                );
+                CREATE TABLE assistant_cache (
+                    hash_key TEXT PRIMARY KEY, session_id TEXT NOT NULL, last_used REAL NOT NULL,
+                    FOREIGN KEY(session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+                );
+                INSERT INTO sessions VALUES
+                    ('common', '{\"history\":[\"owner-a-history\"]}', 1, 'owner-a', 1),
+                    ('ownerless', '{\"history\":[\"old-history\"]}', 1, NULL, 1);
+                INSERT INTO assistant_cache VALUES ('assistant-hash', 'common', 1);",
+            )
+            .unwrap();
+        }
+        let db = Database::open(&tmp).unwrap();
+        assert_eq!(
+            db.lookup_assistant_hash("assistant-hash", "owner-a")
+                .unwrap()
+                .as_deref(),
+            Some("common")
+        );
+        assert!(db
+            .get_session_data("ownerless", Some("owner-a"))
+            .unwrap()
+            .is_none());
+        assert!(db.get_session_data("ownerless", None).unwrap().is_some());
+        let reply = serde_json::json!({"history": ["owner-b-history"]});
+        db.save_session_data("common", reply.as_object().unwrap(), Some("owner-b"))
+            .unwrap();
+        drop(db);
+        let reopened = Database::open(&tmp).unwrap();
+        assert_eq!(
+            reopened
+                .get_session_data("common", Some("owner-a"))
+                .unwrap()
+                .unwrap()["history"][0],
+            "owner-a-history"
+        );
+        assert_eq!(
+            reopened
+                .get_session_data("common", Some("owner-b"))
+                .unwrap()
+                .unwrap()["history"][0],
+            "owner-b-history"
+        );
+        let _ = std::fs::remove_file(tmp);
+    }
 }

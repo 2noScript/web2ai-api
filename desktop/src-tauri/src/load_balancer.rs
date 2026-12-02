@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 use crate::db::{Database, Profile};
 use crate::providers::ProviderErrorPolicy;
 
-const RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(30);
+const RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(10);
 
 fn auth_401_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -17,20 +17,49 @@ fn auth_401_regex() -> &'static Regex {
 
 fn retryable_status_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\b(401|403|429)\b").expect("valid status regex"))
+    RE.get_or_init(|| Regex::new(r"\b(401|429)\b").expect("valid status regex"))
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum LoadBalancerError {
     #[error("No active profile found for provider '{0}'.")]
     NoActiveProfile(String),
+    #[error("Upstream credentials need to be updated.")]
+    NeedsReauth,
+    #[error("Available profiles are rate limited.")]
+    RateLimited(Duration),
+    #[error("Available profiles are cooling down.")]
+    CoolingDown,
     #[error("Database error: {0}")]
     Db(#[from] crate::db::DbError),
 }
 
 pub struct ProfileLoadBalancer {
     indices: Mutex<HashMap<String, usize>>,
-    cooldowns: Mutex<HashMap<String, Instant>>,
+    cooldowns: Mutex<HashMap<CooldownKey, Cooldown>>,
+}
+
+#[derive(Hash, Eq, PartialEq)]
+enum CooldownKey {
+    Profile(String),
+    Provider(String),
+}
+
+struct Cooldown {
+    started_at: Instant,
+    delay: Duration,
+    rate_limit_failures: u32,
+}
+
+impl Cooldown {
+    fn remaining(&self, now: Instant) -> Duration {
+        self.delay
+            .saturating_sub(now.saturating_duration_since(self.started_at))
+    }
+
+    fn is_active(&self, now: Instant) -> bool {
+        !self.remaining(now).is_zero()
+    }
 }
 
 impl Default for ProfileLoadBalancer {
@@ -57,26 +86,36 @@ impl ProfileLoadBalancer {
         provider_type: &str,
     ) -> Result<Vec<Profile>, LoadBalancerError> {
         let all = db.list_profiles_by_type(provider_type)?;
-        let active = all
+        let needs_reauth = all.iter().any(|profile| profile.needs_reauth);
+        let active: Vec<Profile> = all
             .into_iter()
             .filter(|p| {
                 if !p.is_active {
                     return false;
                 }
                 match provider_type {
-                    "deepseek" => p.token.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false),
-                    "gemini" | "metaai" => {
-                        p.cookie.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false)
-                    }
+                    "deepseek" => p
+                        .token
+                        .as_deref()
+                        .map(|s| !s.trim().is_empty())
+                        .unwrap_or(false),
+                    "gemini" | "metaai" => p
+                        .cookie
+                        .as_deref()
+                        .map(|s| !s.trim().is_empty())
+                        .unwrap_or(false),
                     _ => true,
                 }
             })
             .collect();
+        if active.is_empty() && needs_reauth {
+            return Err(LoadBalancerError::NeedsReauth);
+        }
         Ok(active)
     }
 
     /// Select an active profile using sticky session affinity or Round-Robin,
-    /// skipping cooled-down profiles when healthy ones exist.
+    /// skipping profiles in cooldown.
     pub fn select_profile(
         &self,
         db: &Database,
@@ -87,7 +126,7 @@ impl ProfileLoadBalancer {
     }
 
     /// Select an active profile while skipping `excluded_ids` (already failed in this request)
-    /// and respecting temporary cooldowns when non-cooled-down profiles are available.
+    /// and respecting temporary cooldowns even if no other profile is available.
     pub fn select_profile_excluding(
         &self,
         db: &Database,
@@ -96,37 +135,54 @@ impl ProfileLoadBalancer {
         excluded_ids: &[String],
     ) -> Result<(Profile, bool), LoadBalancerError> {
         let active_profiles = self.get_active_profiles(db, provider_type)?;
-        let candidates: Vec<Profile> = active_profiles
-            .into_iter()
-            .filter(|p| !excluded_ids.iter().any(|id| id == &p.id))
-            .collect();
-        if candidates.is_empty() {
-            return Err(LoadBalancerError::NoActiveProfile(provider_type.to_string()));
-        }
-
         let now = Instant::now();
         let mut cooldowns = self.cooldowns.lock().unwrap_or_else(|e| e.into_inner());
-        cooldowns.retain(|_, until| *until > now);
+        cooldowns.retain(|_, cooldown| {
+            cooldown.is_active(now)
+                || (cooldown.rate_limit_failures > 0
+                    && now.saturating_duration_since(cooldown.started_at)
+                        < Duration::from_secs(3600))
+        });
+        if let Some(cooldown) = cooldowns.get(&CooldownKey::Provider(provider_type.to_owned())) {
+            if cooldown.is_active(now) {
+                return Err(LoadBalancerError::RateLimited(cooldown.remaining(now)));
+            }
+        }
 
-        let healthy: Vec<Profile> = candidates
+        let pool: Vec<&Profile> = active_profiles
             .iter()
-            .filter(|p| !cooldowns.contains_key(&p.id))
-            .cloned()
+            .filter(|p| !excluded_ids.contains(&p.id))
+            .filter(|profile| {
+                !cooldowns
+                    .get(&CooldownKey::Profile(profile.id.clone()))
+                    .is_some_and(|cooldown| cooldown.is_active(now))
+            })
             .collect();
-
-        // Prefer non-cooled-down profiles; if all are in cooldown, pick the one expiring soonest.
-        let pool: Vec<Profile> = if !healthy.is_empty() {
-            healthy
-        } else {
-            let mut by_expiry = candidates;
-            by_expiry.sort_by_key(|p| cooldowns.get(&p.id).copied().unwrap_or(now));
-            vec![by_expiry.remove(0)]
-        };
+        if pool.is_empty() {
+            if let Some(wait) = active_profiles
+                .iter()
+                .filter_map(|profile| cooldowns.get(&CooldownKey::Profile(profile.id.clone())))
+                .filter(|cooldown| cooldown.rate_limit_failures > 0 && cooldown.is_active(now))
+                .map(|cooldown| cooldown.remaining(now))
+                .min()
+            {
+                return Err(LoadBalancerError::RateLimited(wait));
+            }
+            if active_profiles
+                .iter()
+                .any(|profile| !excluded_ids.contains(&profile.id))
+            {
+                return Err(LoadBalancerError::CoolingDown);
+            }
+            return Err(LoadBalancerError::NoActiveProfile(
+                provider_type.to_string(),
+            ));
+        }
 
         if let Some(ref sdata) = session_data {
             if let Some(sticky_pid) = sdata.get("profile_id").and_then(|v| v.as_str()) {
                 if let Some(found) = pool.iter().find(|p| p.id == sticky_pid) {
-                    return Ok((found.clone(), true));
+                    return Ok(((*found).clone(), true));
                 }
             }
         }
@@ -144,24 +200,77 @@ impl ProfileLoadBalancer {
         Ok((selected, false))
     }
 
-    pub fn handle_profile_failure(
+    pub fn cool_down_profile(&self, profile_id: &str) {
+        self.set_cooldown(CooldownKey::Profile(profile_id.to_owned()), None, false);
+    }
+
+    pub fn handle_rate_limit(
         &self,
-        db: &Database,
+        provider_id: &str,
         profile_id: &str,
-        session_data: Option<&mut Map<String, Value>>,
-        is_permanent: bool,
-    ) {
-        if is_permanent {
-            let _ = db.deactivate_profile(profile_id);
-            let mut cooldowns = self.cooldowns.lock().unwrap_or_else(|e| e.into_inner());
-            cooldowns.remove(profile_id);
-        } else {
-            let mut cooldowns = self.cooldowns.lock().unwrap_or_else(|e| e.into_inner());
-            cooldowns.insert(profile_id.to_string(), Instant::now() + RATE_LIMIT_COOLDOWN);
+        scope: crate::providers::RateLimitScope,
+        retry_after: Option<Duration>,
+    ) -> Duration {
+        let key = match scope {
+            crate::providers::RateLimitScope::Profile => {
+                CooldownKey::Profile(profile_id.to_owned())
+            }
+            crate::providers::RateLimitScope::Provider => {
+                CooldownKey::Provider(provider_id.to_owned())
+            }
+        };
+        self.set_cooldown(key, retry_after, true)
+    }
+
+    fn set_cooldown(
+        &self,
+        key: CooldownKey,
+        retry_after: Option<Duration>,
+        rate_limited: bool,
+    ) -> Duration {
+        use std::collections::hash_map::Entry;
+        let mut cooldowns = self.cooldowns.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let entry = match cooldowns.entry(key) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(Cooldown {
+                started_at: now,
+                delay: Duration::ZERO,
+                rate_limit_failures: 0,
+            }),
+        };
+        let remaining = entry.remaining(now);
+        if rate_limited && !entry.is_active(now) {
+            entry.rate_limit_failures = entry.rate_limit_failures.saturating_add(1);
+        } else if rate_limited && entry.rate_limit_failures == 0 {
+            entry.rate_limit_failures = 1;
         }
-        if let Some(sdata) = session_data {
-            if sdata.get("profile_id").and_then(|v| v.as_str()) == Some(profile_id) {
-                sdata.remove("profile_id");
+        let delay = retry_after.unwrap_or_else(|| {
+            let factor = 1 << entry.rate_limit_failures.saturating_sub(1).min(4);
+            let delay = (RATE_LIMIT_COOLDOWN * factor).min(Duration::from_secs(120));
+            if rate_limited {
+                delay + Duration::from_millis(u64::from(uuid::Uuid::new_v4().as_bytes()[0]) * 4)
+            } else {
+                RATE_LIMIT_COOLDOWN
+            }
+        });
+        entry.delay = remaining.max(delay);
+        entry.started_at = now;
+        entry.delay
+    }
+
+    pub fn record_success(&self, provider_id: &str, profile_id: &str) {
+        let now = Instant::now();
+        let mut cooldowns = self.cooldowns.lock().unwrap_or_else(|e| e.into_inner());
+        for key in [
+            CooldownKey::Profile(profile_id.to_owned()),
+            CooldownKey::Provider(provider_id.to_owned()),
+        ] {
+            if cooldowns
+                .get(&key)
+                .is_some_and(|cooldown| !cooldown.is_active(now))
+            {
+                cooldowns.remove(&key);
             }
         }
     }
@@ -182,14 +291,20 @@ impl ProfileLoadBalancer {
         ];
         if generic_non_auth.iter().any(|kw| msg.contains(kw))
             || policy.cooldown_keywords.iter().any(|kw| msg.contains(kw))
-            || policy.non_retryable_keywords.iter().any(|kw| msg.contains(kw))
+            || policy
+                .non_retryable_keywords
+                .iter()
+                .any(|kw| msg.contains(kw))
         {
             return false;
         }
 
         let generic_auth = ["unauthorized", "unauthenticated"];
         if generic_auth.iter().any(|kw| msg.contains(kw))
-            || policy.auth_failure_keywords.iter().any(|kw| msg.contains(kw))
+            || policy
+                .auth_failure_keywords
+                .iter()
+                .any(|kw| msg.contains(kw))
         {
             return true;
         }
@@ -203,7 +318,11 @@ impl ProfileLoadBalancer {
 
     pub fn is_retryable_error_for(policy: ProviderErrorPolicy, err: &str) -> bool {
         let msg = err.to_lowercase();
-        if policy.non_retryable_keywords.iter().any(|kw| msg.contains(kw)) {
+        if policy
+            .non_retryable_keywords
+            .iter()
+            .any(|kw| msg.contains(kw))
+        {
             return false;
         }
         let generic_retryable = [
@@ -216,7 +335,10 @@ impl ProfileLoadBalancer {
         ];
         if generic_retryable.iter().any(|kw| msg.contains(kw))
             || policy.cooldown_keywords.iter().any(|kw| msg.contains(kw))
-            || policy.auth_failure_keywords.iter().any(|kw| msg.contains(kw))
+            || policy
+                .auth_failure_keywords
+                .iter()
+                .any(|kw| msg.contains(kw))
         {
             return true;
         }
@@ -241,8 +363,13 @@ mod tests {
             non_retryable_keywords: &["session is not authenticated"],
         };
 
-        assert!(ProfileLoadBalancer::is_auth_failure("HTTP 401 Unauthorized"));
-        assert!(ProfileLoadBalancer::is_auth_failure_for(gm_policy, "invalid cookie"));
+        assert!(ProfileLoadBalancer::is_auth_failure(
+            "HTTP 401 Unauthorized"
+        ));
+        assert!(ProfileLoadBalancer::is_auth_failure_for(
+            gm_policy,
+            "invalid cookie"
+        ));
         assert!(!ProfileLoadBalancer::is_auth_failure_for(
             ds_policy,
             r#"create_chat_session error: {"code":40003,"data":null,"msg":"INVALID_TOKEN"}"#
@@ -251,7 +378,9 @@ mod tests {
             ds_policy,
             r#"provider error: create_chat_session error: {"code":40003,"data":null,"msg":"INVALID_TOKEN"}"#
         ));
-        assert!(!ProfileLoadBalancer::is_auth_failure("429 Too Many Requests"));
+        assert!(!ProfileLoadBalancer::is_auth_failure(
+            "429 Too Many Requests"
+        ));
         assert!(!ProfileLoadBalancer::is_auth_failure_for(
             gm_policy,
             "Session is not authenticated"
@@ -260,8 +389,14 @@ mod tests {
             gm_policy,
             "Session is not authenticated"
         ));
-        assert!(!ProfileLoadBalancer::is_auth_failure_for(gm_policy, "40300 missing_header"));
-        assert!(ProfileLoadBalancer::is_retryable_error_for(gm_policy, "40300 missing_header"));
+        assert!(!ProfileLoadBalancer::is_auth_failure_for(
+            gm_policy,
+            "40300 missing_header"
+        ));
+        assert!(ProfileLoadBalancer::is_retryable_error_for(
+            gm_policy,
+            "40300 missing_header"
+        ));
     }
 
     fn open_temp_db(name: &str) -> Database {
@@ -288,7 +423,7 @@ mod tests {
         let p2 = add_deepseek_profile(&db, "p2", "tok2");
 
         let lb = ProfileLoadBalancer::new();
-        lb.handle_profile_failure(&db, &p1.id, None, false);
+        lb.cool_down_profile(&p1.id);
 
         for _ in 0..3 {
             let (chosen, _) = lb.select_profile(&db, "deepseek", None).unwrap();
@@ -297,15 +432,46 @@ mod tests {
     }
 
     #[test]
-    fn single_profile_falls_back_even_when_in_cooldown() {
+    fn single_profile_waits_for_cooldown() {
         let db = open_temp_db("single");
         let p1 = add_deepseek_profile(&db, "only", "tok1");
 
         let lb = ProfileLoadBalancer::new();
-        lb.handle_profile_failure(&db, &p1.id, None, false);
+        lb.cool_down_profile(&p1.id);
 
-        let (chosen, _) = lb.select_profile(&db, "deepseek", None).unwrap();
-        assert_eq!(chosen.id, p1.id);
+        assert!(matches!(
+            lb.select_profile(&db, "deepseek", None),
+            Err(LoadBalancerError::CoolingDown)
+        ));
+    }
+
+    #[test]
+    fn rate_limit_uses_upstream_delay_and_resets_local_backoff_after_a_success() {
+        let lb = ProfileLoadBalancer::new();
+        let record_limit = |delay| {
+            lb.handle_rate_limit(
+                "deepseek",
+                "p1",
+                crate::providers::RateLimitScope::Profile,
+                delay,
+            )
+        };
+        let expire = || {
+            let mut cooldowns = lb.cooldowns.lock().unwrap();
+            let cooldown = cooldowns
+                .get_mut(&CooldownKey::Profile("p1".into()))
+                .unwrap();
+            cooldown.started_at -= cooldown.delay;
+        };
+        assert_eq!(
+            record_limit(Some(Duration::from_secs(31))),
+            Duration::from_secs(31)
+        );
+        expire();
+        assert!((Duration::from_secs(20)..=Duration::from_secs(22)).contains(&record_limit(None)));
+        expire();
+        lb.record_success("deepseek", "p1");
+        assert!((Duration::from_secs(10)..=Duration::from_secs(12)).contains(&record_limit(None)));
     }
 
     #[test]

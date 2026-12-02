@@ -5,6 +5,7 @@ pub mod metaai;
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::Stream;
@@ -31,6 +32,12 @@ pub enum StreamEvent {
 
 pub type ProviderStream = Pin<Box<dyn Stream<Item = Result<StreamEvent, ProviderError>> + Send>>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RateLimitScope {
+    Profile,
+    Provider,
+}
+
 #[derive(Debug, Error)]
 pub enum ProviderError {
     #[error("missing credentials for provider `{0}`")]
@@ -39,10 +46,49 @@ pub enum ProviderError {
     Http(#[from] wreq::Error),
     #[error("unexpected upstream response ({status}): {body}")]
     Upstream { status: u16, body: String },
+    #[error("upstream rate limit ({code})")]
+    RateLimited {
+        code: u16,
+        retry_after: Option<Duration>,
+        scope: RateLimitScope,
+    },
+    #[error("upstream credentials expired")]
+    CredentialsExpired,
+    #[error("upstream session or parent message is no longer valid")]
+    SessionExpired,
+    #[error("upstream refused access")]
+    Forbidden,
     #[error("provider error: {0}")]
     Other(String),
     #[error("not yet implemented for provider `{0}`")]
     NotImplemented(&'static str),
+}
+
+impl ProviderError {
+    pub fn is_rate_limited(&self) -> bool {
+        matches!(
+            self,
+            Self::RateLimited { .. } | Self::Upstream { status: 429, .. }
+        )
+    }
+
+    pub fn rate_limit_scope(&self) -> RateLimitScope {
+        match self {
+            Self::RateLimited { scope, .. } => *scope,
+            _ => RateLimitScope::Provider,
+        }
+    }
+
+    pub fn is_forbidden(&self) -> bool {
+        matches!(self, Self::Forbidden | Self::Upstream { status: 403, .. })
+    }
+
+    pub fn retry_after(&self) -> Option<Duration> {
+        match self {
+            Self::RateLimited { retry_after, .. } => *retry_after,
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -113,11 +159,7 @@ impl ProviderRegistry {
                 .get(id)
                 .map(|p| p.models())
                 .unwrap_or_default(),
-            None => self
-                .providers
-                .values()
-                .flat_map(|p| p.models())
-                .collect(),
+            None => self.providers.values().flat_map(|p| p.models()).collect(),
         };
         ModelList::new(data)
     }
@@ -169,9 +211,6 @@ impl ProviderRegistry {
             }
         }
 
-        Err(
-            "Model must use 'provider:model' format (e.g. 'deepseek:deepseek-chat')."
-                .to_string(),
-        )
+        Err("Model must use 'provider:model' format (e.g. 'deepseek:deepseek-chat').".to_string())
     }
 }

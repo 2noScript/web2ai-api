@@ -88,7 +88,10 @@ async fn tool_http_session_round_trip_preserves_calls_and_clean_history() {
     let (status, stream) = post_tool(app, &key, "tools_session", second).await;
     assert_eq!(status, StatusCode::OK, "{stream}");
     assert!(stream.contains("verified") && stream.contains("data: [DONE]"));
-    let saved = db.get_session_data("tools_session").unwrap().unwrap();
+    let saved = db
+        .get_session_data("tools_session", Some(&Database::get_api_key_hash(&key)))
+        .unwrap()
+        .unwrap();
     let history = saved["history"].as_array().unwrap();
     assert_eq!(history.len(), 4);
     assert_eq!(history[1]["tool_calls"][0]["id"], id);
@@ -111,7 +114,10 @@ async fn tool_http_retries_once_and_does_not_save_invalid_output() {
     let (status, _) = post_tool(app.clone(), &key, "retry_ok", tool_body()).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(mock.recorded_prompts().len(), 2);
-    let saved = db.get_session_data("retry_ok").unwrap().unwrap();
+    let saved = db
+        .get_session_data("retry_ok", Some(&Database::get_api_key_hash(&key)))
+        .unwrap()
+        .unwrap();
     assert!(!serde_json::to_string(&saved)
         .unwrap()
         .contains("VALIDATION FEEDBACK"));
@@ -121,7 +127,10 @@ async fn tool_http_retries_once_and_does_not_save_invalid_output() {
     assert_eq!(status, StatusCode::BAD_GATEWAY);
     let error: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(error["error"]["code"], "invalid_tool_output");
-    assert!(db.get_session_data("retry_failed").unwrap().is_none());
+    assert!(db
+        .get_session_data("retry_failed", Some(&Database::get_api_key_hash(&key)))
+        .unwrap()
+        .is_none());
     assert_eq!(mock.recorded_prompts().len(), 4);
     let _ = std::fs::remove_file(tmp);
 }
@@ -195,8 +204,14 @@ async fn tool_http_sessions_remain_isolated_when_requests_are_concurrent() {
     );
     assert_eq!(a.0, StatusCode::OK);
     assert_eq!(b.0, StatusCode::OK);
-    let a = db.get_session_data("tool_a").unwrap().unwrap();
-    let b = db.get_session_data("tool_b").unwrap().unwrap();
+    let a = db
+        .get_session_data("tool_a", Some(&Database::get_api_key_hash(&key)))
+        .unwrap()
+        .unwrap();
+    let b = db
+        .get_session_data("tool_b", Some(&Database::get_api_key_hash(&key)))
+        .unwrap()
+        .unwrap();
     assert_ne!(
         a["history"][1]["tool_calls"][0]["id"],
         b["history"][1]["tool_calls"][0]["id"]
@@ -243,9 +258,10 @@ impl crate::providers::Provider for ToolFailureProvider {
         self.attempts.lock().unwrap().push((token.clone(), prompt));
         assert!(!session.contains_key("deepseek_chat_session_id"));
         match token.as_str() {
-            "tok_test" => Err(crate::providers::ProviderError::Upstream {
-                status: 429,
-                body: "rate limited".into(),
+            "tok_test" => Err(crate::providers::ProviderError::RateLimited {
+                code: 429,
+                retry_after: None,
+                scope: crate::providers::RateLimitScope::Profile,
             }),
             "tok_timeout" => Err(crate::providers::ProviderError::Upstream {
                 status: 504,
@@ -293,7 +309,12 @@ async fn tool_http_failover_rebuilds_transcript_after_database_restart() {
         "deepseek_chat_session_id".into(),
         serde_json::json!("stale"),
     );
-    db.save_session_data("restart_tools", &saved, None).unwrap();
+    db.save_session_data(
+        "restart_tools",
+        &saved,
+        Some(&Database::get_api_key_hash(&key)),
+    )
+    .unwrap();
     // Reopen SQLite and create a new manager to exercise persistence rather than in-memory state.
     let reopened = Arc::new(Database::open(&tmp).unwrap());
     let app = build_router(AppState {
@@ -316,7 +337,10 @@ async fn tool_http_failover_rebuilds_transcript_after_database_restart() {
         attempts[1].1.contains("prior context") && attempts[1].1.contains("actual file contents")
     );
     assert_eq!(
-        reopened.get_session_data("restart_tools").unwrap().unwrap()["history"]
+        reopened
+            .get_session_data("restart_tools", Some(&Database::get_api_key_hash(&key)))
+            .unwrap()
+            .unwrap()["history"]
             .as_array()
             .unwrap()
             .len(),
@@ -361,7 +385,10 @@ async fn tool_http_timeout_is_json_error_and_cancel_does_not_commit_history() {
                     .is_err()
             );
         }
-        assert!(db.get_session_data("tool_timeout").unwrap().is_none());
+        assert!(db
+            .get_session_data("tool_timeout", Some(&Database::get_api_key_hash(&key)))
+            .unwrap()
+            .is_none());
         let _ = std::fs::remove_file(tmp);
     }
 }

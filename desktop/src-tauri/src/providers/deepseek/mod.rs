@@ -12,10 +12,12 @@ use wreq::{
     header::{HeaderMap, HeaderValue},
     multipart, Client,
 };
-    
+
 use crate::http_client::build_browser_client;
 use crate::openai::{ChatCompletionRequest, ChatCompletionResponse, ChatMessage, ModelObject};
-use crate::providers::{Provider, ProviderCredentials, ProviderError, ProviderStream, StreamEvent};
+use crate::providers::{
+    Provider, ProviderCredentials, ProviderError, ProviderStream, RateLimitScope, StreamEvent,
+};
 use crate::session::ImageAttachment;
 
 const DEEPSEEK_BASE_URL: &str = "https://chat.deepseek.com";
@@ -114,16 +116,17 @@ impl DeepSeekProvider {
             .await?;
 
         let status = resp.status().as_u16();
+        let retry_after = read_retry_after(resp.headers());
         let body_text = resp.text().await?;
         if status != 200 {
-            return Err(ProviderError::Upstream {
-                status,
-                body: body_text,
-            });
+            return Err(response_error(status, body_text, retry_after));
         }
 
         let json: Value = serde_json::from_str(&body_text)
             .map_err(|e| ProviderError::Other(format!("invalid create_chat_session json: {e}")))?;
+        if let Some(error) = parse_error_payload(&json, retry_after) {
+            return Err(error);
+        }
 
         if json.get("code").and_then(|v| v.as_i64()) != Some(0) {
             return Err(ProviderError::Other(format!(
@@ -170,16 +173,17 @@ impl DeepSeekProvider {
             .await?;
 
         let status = resp.status().as_u16();
+        let retry_after = read_retry_after(resp.headers());
         let body_text = resp.text().await?;
         if status != 200 {
-            return Err(ProviderError::Upstream {
-                status,
-                body: body_text,
-            });
+            return Err(response_error(status, body_text, retry_after));
         }
 
         let json: Value = serde_json::from_str(&body_text)
             .map_err(|e| ProviderError::Other(format!("invalid pow challenge json: {e}")))?;
+        if let Some(error) = parse_error_payload(&json, retry_after) {
+            return Err(error);
+        }
 
         if json.get("code").and_then(|v| v.as_i64()) != Some(0) {
             return Err(ProviderError::Other(format!(
@@ -236,15 +240,16 @@ impl DeepSeekProvider {
                 .await?;
 
             let status = resp.status().as_u16();
+            let retry_after = read_retry_after(resp.headers());
             let body_text = resp.text().await?;
             if status != 200 {
-                return Err(ProviderError::Upstream {
-                    status,
-                    body: body_text,
-                });
+                return Err(response_error(status, body_text, retry_after));
             }
             let json: Value = serde_json::from_str(&body_text)
                 .map_err(|e| ProviderError::Other(format!("upload_file json error: {e}")))?;
+            if let Some(error) = parse_error_payload(&json, retry_after) {
+                return Err(error);
+            }
             let file_id = json["data"]["biz_data"]["id"]
                 .as_str()
                 .ok_or_else(|| ProviderError::Other(format!("upload_file missing id: {json}")))?;
@@ -389,19 +394,100 @@ fn build_prompt(messages: &[ChatMessage]) -> String {
     String::new()
 }
 
-fn is_retryable_error(msg: &str) -> bool {
-    let lower = msg.to_lowercase();
-    [
-        "invalid message id",
-        "40300",
-        "missing_header",
-        "too frequent",
-        "session",
-        "being generated",
-        "please try again later",
-    ]
-    .iter()
-    .any(|kw| lower.contains(kw))
+fn read_retry_after(headers: &HeaderMap) -> Option<Duration> {
+    let value = headers.get("retry-after")?.to_str().ok()?.trim();
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let date = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+    Some(
+        date.signed_duration_since(chrono::Utc::now())
+            .to_std()
+            .unwrap_or_default(),
+    )
+}
+
+fn parse_error_payload(value: &Value, retry_after: Option<Duration>) -> Option<ProviderError> {
+    let value = value
+        .get("error")
+        .filter(|error| error.is_object())
+        .unwrap_or(value);
+    let field = &value["code"];
+    let code = field.as_u64().or_else(|| field.as_str()?.parse().ok());
+    match code {
+        Some(429) => Some(ProviderError::RateLimited {
+            code: 429,
+            retry_after,
+            scope: RateLimitScope::Provider,
+        }),
+        Some(40003) => Some(ProviderError::RateLimited {
+            code: 40003,
+            retry_after,
+            scope: RateLimitScope::Profile,
+        }),
+        Some(401) => Some(ProviderError::CredentialsExpired),
+        Some(403 | 40300) => Some(ProviderError::Forbidden),
+        _ if code != Some(0) => ["msg", "message", "error"]
+            .into_iter()
+            .filter_map(|field| value[field].as_str())
+            .find_map(|message| parse_error_message(message, retry_after)),
+        _ => None,
+    }
+}
+
+fn parse_error_message(message: &str, retry_after: Option<Duration>) -> Option<ProviderError> {
+    let normalized = message.trim().trim_end_matches('.').to_ascii_lowercase();
+    match normalized.as_str() {
+        "invalid_token" => Some(ProviderError::RateLimited {
+            code: 40003,
+            retry_after,
+            scope: RateLimitScope::Profile,
+        }),
+        "rate limit" | "rate_limit" | "too many requests" | "too frequent" | "too_frequent" => {
+            Some(ProviderError::RateLimited {
+                code: 429,
+                retry_after,
+                scope: RateLimitScope::Provider,
+            })
+        }
+        "expired token" | "token expired" | "token has expired" => {
+            Some(ProviderError::CredentialsExpired)
+        }
+        "invalid message id"
+        | "invalid parent message id"
+        | "invalid chat session id"
+        | "chat session not found"
+        | "chat session expired"
+        | "session not found"
+        | "session expired" => Some(ProviderError::SessionExpired),
+        "missing_header" | "forbidden" | "permission denied" => Some(ProviderError::Forbidden),
+        _ => None,
+    }
+}
+
+fn response_error(status: u16, body: String, retry_after: Option<Duration>) -> ProviderError {
+    if status == 429 {
+        return ProviderError::RateLimited {
+            code: 429,
+            retry_after,
+            scope: RateLimitScope::Provider,
+        };
+    }
+    let parsed = serde_json::from_str::<Value>(&body)
+        .ok()
+        .and_then(|value| parse_error_payload(&value, retry_after));
+    match (status, parsed) {
+        (
+            403,
+            Some(error @ (ProviderError::RateLimited { .. } | ProviderError::CredentialsExpired)),
+        ) => error,
+        (403, _) => ProviderError::Forbidden,
+        (401, Some(error @ ProviderError::RateLimited { .. })) => error,
+        (401, _) => ProviderError::CredentialsExpired,
+        (_, Some(error)) => error,
+        (200, None) => ProviderError::Other("unexpected non-stream completion response".into()),
+        (_, None) => ProviderError::Upstream { status, body },
+    }
 }
 
 #[derive(Default)]
@@ -413,6 +499,7 @@ struct SseAccumulator {
     thought: String,
     title: Option<String>,
     response_message_id: Option<i64>,
+    retry_after: Option<Duration>,
 }
 
 impl SseAccumulator {
@@ -483,7 +570,10 @@ impl SseAccumulator {
                     }
                 } else if let Some(p) = map.get("p").and_then(|v| v.as_str()) {
                     let tp = p.rsplit('/').next().unwrap_or("");
-                    if matches!(tp, "status" | "finish_reason" | "state" | "completion_state") {
+                    if matches!(
+                        tp,
+                        "status" | "finish_reason" | "state" | "completion_state"
+                    ) {
                         return;
                     }
                     if matches!(tp, "response" | "content" | "fragment" | "fragments")
@@ -509,30 +599,39 @@ impl SseAccumulator {
         }
     }
 
-    fn feed_line(&mut self, raw_line: &str) -> Result<(String, String), String> {
+    fn feed_line(&mut self, raw_line: &str) -> Result<(String, String), ProviderError> {
         let mut delta_content = String::new();
         let mut delta_thought = String::new();
         let line = raw_line.trim();
         if line.is_empty() {
             return Ok((delta_content, delta_thought));
         }
-        if let Some(ev) = line.strip_prefix("event: ") {
+        if let Some(ev) = line.strip_prefix("event:") {
             self.event = ev.trim().to_string();
             return Ok((delta_content, delta_thought));
         }
-        if let Some(raw_data) = line.strip_prefix("data: ") {
+        if let Some(raw_data) = line.strip_prefix("data:") {
             let data_str = raw_data.trim();
             if data_str == "[DONE]" {
                 return Ok((delta_content, delta_thought));
             }
-            let Ok(parsed) = serde_json::from_str::<Value>(data_str) else {
-                return Ok((delta_content, delta_thought));
+            let parsed = match serde_json::from_str::<Value>(data_str) {
+                Ok(value) => value,
+                Err(_) if self.event == "error" => Value::String(data_str.into()),
+                Err(_) => return Ok((delta_content, delta_thought)),
             };
 
-            if parsed.get("code").and_then(|v| v.as_i64()) == Some(40300)
-                || parsed.to_string().to_lowercase().contains("missing_header")
-            {
-                return Err(parsed.to_string());
+            if let Some(error) = parse_error_payload(&parsed, self.retry_after) {
+                return Err(error);
+            }
+
+            if self.event == "error" {
+                let message = parsed.as_str().or_else(|| parsed["message"].as_str());
+                return Err(message
+                    .and_then(|message| parse_error_message(message, self.retry_after))
+                    .unwrap_or_else(|| {
+                        ProviderError::Other("DeepSeek stream reported an error".into())
+                    }));
             }
 
             if self.event == "ready" {
@@ -559,13 +658,17 @@ impl SseAccumulator {
                     .get("content")
                     .and_then(|v| v.as_str())
                     .unwrap_or("unknown toast error");
-                return Err(format!("DeepSeek Error: {content}"));
+                return Err(
+                    parse_error_message(content, self.retry_after).unwrap_or_else(|| {
+                        ProviderError::Other(format!("DeepSeek Error: {content}"))
+                    }),
+                );
             }
         }
         Ok((delta_content, delta_thought))
     }
 
-    fn feed_sse_text(&mut self, sse_body: &str) -> Result<(), String> {
+    fn feed_sse_text(&mut self, sse_body: &str) -> Result<(), ProviderError> {
         for raw_line in sse_body.lines() {
             let _ = self.feed_line(raw_line)?;
         }
@@ -581,15 +684,7 @@ impl Provider for DeepSeekProvider {
 
     fn error_policy(&self) -> crate::providers::ProviderErrorPolicy {
         crate::providers::ProviderErrorPolicy {
-            cooldown_keywords: &[
-                "\"code\":40003",
-                "\"code\": 40003",
-                "invalid_token",
-                "too frequent",
-                "too_frequent",
-                "being generated",
-                "please try again later",
-            ],
+            cooldown_keywords: &[],
             auth_failure_keywords: &["invalid token", "expired token", "token expired"],
             non_retryable_keywords: &[],
         }
@@ -635,164 +730,94 @@ impl Provider for DeepSeekProvider {
             .get("deepseek_parent_message_id")
             .and_then(|v| v.as_i64());
 
-        let mut last_err = String::new();
-        for attempt in 0..3 {
-            let (chat_session_id, parent_message_id) = if attempt == 0 {
-                if let Some(ref sid) = existing_sid {
-                    (sid.clone(), existing_parent)
-                } else {
-                    match self.create_chat_session(token).await {
-                        Ok(id) => (id, None),
-                        Err(e) => {
-                            last_err = e.to_string();
-                            if crate::load_balancer::ProfileLoadBalancer::is_retryable_error_for(
-                                self.error_policy(),
-                                &last_err,
-                            ) {
-                                return Err(e);
-                            }
-                            if attempt < 2 {
-                                tokio::time::sleep(Duration::from_millis(1200)).await;
-                                continue;
-                            }
-                            return Err(e);
-                        }
-                    }
-                }
-            } else {
-                match self.create_chat_session(token).await {
-                    Ok(id) => (id, None),
-                    Err(e) => {
-                        last_err = e.to_string();
-                        if crate::load_balancer::ProfileLoadBalancer::is_retryable_error_for(
-                            self.error_policy(),
-                            &last_err,
-                        ) {
-                            return Err(e);
-                        }
-                        continue;
-                    }
-                }
-            };
+        let (chat_session_id, parent_message_id) = match existing_sid {
+            Some(id) => (id, existing_parent),
+            None => (self.create_chat_session(token).await?, None),
+        };
 
-            let ref_file_ids = self
-                .upload_attachments(token, &chat_session_id, attachments)
-                .await?;
+        let ref_file_ids = self
+            .upload_attachments(token, &chat_session_id, attachments)
+            .await?;
 
-            let challenge = match self
-                .create_pow_challenge(token, &chat_session_id, "/api/v0/chat/completion")
-                .await
-            {
-                Ok(c) => c,
-                Err(e) => {
-                    last_err = e.to_string();
-                    if crate::load_balancer::ProfileLoadBalancer::is_retryable_error_for(
-                        self.error_policy(),
-                        &last_err,
-                    ) {
-                        return Err(e);
-                    }
-                    if attempt < 2 {
-                        tokio::time::sleep(Duration::from_millis(1200)).await;
-                        continue;
-                    }
-                    return Err(e);
-                }
-            };
+        let challenge = self
+            .create_pow_challenge(token, &chat_session_id, "/api/v0/chat/completion")
+            .await?;
+        let pow_response = Self::solve_pow_challenge_async(challenge).await?;
 
-            let pow_response = Self::solve_pow_challenge_async(challenge).await?;
-
-            let url = format!("{DEEPSEEK_BASE_URL}/api/v0/chat/completion");
-            let referer = format!("{DEEPSEEK_BASE_URL}/a/chat/s/{chat_session_id}");
-            let mut headers = Self::base_headers(token, Some(&referer))?;
-            headers.insert("accept", HeaderValue::from_static("text/event-stream"));
-            headers.insert(
-                "x-ds-pow-response",
-                HeaderValue::from_str(&pow_response)
-                    .map_err(|e| ProviderError::Other(format!("invalid pow header: {e}")))?,
-            );
-            if let Ok(hv) = HeaderValue::from_str(&referer) {
-                headers.insert("referrer", hv);
-            }
-
-            let payload = json!({
-                "chat_session_id": chat_session_id,
-                "parent_message_id": parent_message_id,
-                "model_type": "default",
-                "prompt": prompt,
-                "ref_file_ids": ref_file_ids,
-                "thinking_enabled": thinking_enabled,
-                "search_enabled": false,
-                "action": Value::Null,
-                "preempt": false,
-            });
-
-            let resp = self
-                .client
-                .post(&url)
-                .headers(headers)
-                .json(&payload)
-                .send()
-                .await?;
-
-            let status = resp.status().as_u16();
-            let content_type = resp
-                .headers()
-                .get("content-type")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .to_string();
-            let body_text = resp.text().await?;
-
-            if status != 200 || !content_type.contains("text/event-stream") {
-                last_err = format!("HTTP {status}: {body_text}");
-                if attempt < 2 && is_retryable_error(&last_err) {
-                    tokio::time::sleep(Duration::from_millis(1200)).await;
-                    continue;
-                }
-                return Err(ProviderError::Upstream {
-                    status,
-                    body: body_text,
-                });
-            }
-
-            let mut acc = SseAccumulator {
-                thinking_enabled,
-                ..Default::default()
-            };
-
-            if let Err(err_msg) = acc.feed_sse_text(&body_text) {
-                last_err = err_msg.clone();
-                if attempt < 2 && is_retryable_error(&err_msg) {
-                    tokio::time::sleep(Duration::from_millis(1200)).await;
-                    continue;
-                }
-                return Err(ProviderError::Other(err_msg));
-            }
-
-            session_data.insert(
-                "deepseek_chat_session_id".to_string(),
-                Value::String(chat_session_id),
-            );
-            if let Some(mid) = acc.response_message_id {
-                session_data.insert(
-                    "deepseek_parent_message_id".to_string(),
-                    Value::Number(mid.into()),
-                );
-            }
-
-            let reasoning = if acc.thought.is_empty() {
-                None
-            } else {
-                Some(acc.thought)
-            };
-            let mut completion =
-                ChatCompletionResponse::simple(resolved_model, acc.content, reasoning);
-            completion.title = acc.title;
-            return Ok(completion);
+        let url = format!("{DEEPSEEK_BASE_URL}/api/v0/chat/completion");
+        let referer = format!("{DEEPSEEK_BASE_URL}/a/chat/s/{chat_session_id}");
+        let mut headers = Self::base_headers(token, Some(&referer))?;
+        headers.insert("accept", HeaderValue::from_static("text/event-stream"));
+        headers.insert(
+            "x-ds-pow-response",
+            HeaderValue::from_str(&pow_response)
+                .map_err(|e| ProviderError::Other(format!("invalid pow header: {e}")))?,
+        );
+        if let Ok(hv) = HeaderValue::from_str(&referer) {
+            headers.insert("referrer", hv);
         }
 
-        Err(ProviderError::Other(last_err))
+        let payload = json!({
+            "chat_session_id": chat_session_id,
+            "parent_message_id": parent_message_id,
+            "model_type": "default",
+            "prompt": prompt,
+            "ref_file_ids": ref_file_ids,
+            "thinking_enabled": thinking_enabled,
+            "search_enabled": false,
+            "action": Value::Null,
+            "preempt": false,
+        });
+
+        let resp = self
+            .client
+            .post(&url)
+            .headers(headers)
+            .json(&payload)
+            .send()
+            .await?;
+
+        let status = resp.status().as_u16();
+        let retry_after = read_retry_after(resp.headers());
+        let content_type = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let body_text = resp.text().await?;
+
+        if status != 200 || !content_type.contains("text/event-stream") {
+            return Err(response_error(status, body_text, retry_after));
+        }
+
+        let mut acc = SseAccumulator {
+            thinking_enabled,
+            retry_after,
+            ..Default::default()
+        };
+
+        acc.feed_sse_text(&body_text)?;
+
+        session_data.insert(
+            "deepseek_chat_session_id".to_string(),
+            Value::String(chat_session_id),
+        );
+        if let Some(mid) = acc.response_message_id {
+            session_data.insert(
+                "deepseek_parent_message_id".to_string(),
+                Value::Number(mid.into()),
+            );
+        }
+
+        let reasoning = if acc.thought.is_empty() {
+            None
+        } else {
+            Some(acc.thought)
+        };
+        let mut completion = ChatCompletionResponse::simple(resolved_model, acc.content, reasoning);
+        completion.title = acc.title;
+        Ok(completion)
     }
 
     async fn chat_completions_stream(
@@ -869,6 +894,7 @@ impl Provider for DeepSeekProvider {
             .await?;
 
         let status = resp.status().as_u16();
+        let retry_after = read_retry_after(resp.headers());
         let content_type = resp
             .headers()
             .get("content-type")
@@ -878,10 +904,7 @@ impl Provider for DeepSeekProvider {
 
         if status != 200 || !content_type.contains("text/event-stream") {
             let body_text = resp.text().await.unwrap_or_default();
-            return Err(ProviderError::Upstream {
-                status,
-                body: body_text,
-            });
+            return Err(response_error(status, body_text, retry_after));
         }
 
         let (tx, rx) = mpsc::channel::<Result<StreamEvent, ProviderError>>(64);
@@ -890,6 +913,7 @@ impl Provider for DeepSeekProvider {
         tokio::spawn(async move {
             let mut acc = SseAccumulator {
                 thinking_enabled,
+                retry_after,
                 ..Default::default()
             };
             let mut buf = String::new();
@@ -912,7 +936,7 @@ impl Provider for DeepSeekProvider {
                                     }
                                 }
                                 Err(e) => {
-                                    let _ = tx.send(Err(ProviderError::Other(e))).await;
+                                    let _ = tx.send(Err(e)).await;
                                     return;
                                 }
                             }
@@ -926,12 +950,18 @@ impl Provider for DeepSeekProvider {
             }
 
             if !buf.trim().is_empty() {
-                if let Ok((dc, dt)) = acc.feed_line(&buf) {
-                    if !dt.is_empty() && thinking_enabled {
-                        let _ = tx.send(Ok(StreamEvent::Reasoning(dt))).await;
+                match acc.feed_line(&buf) {
+                    Ok((dc, dt)) => {
+                        if !dt.is_empty() && thinking_enabled {
+                            let _ = tx.send(Ok(StreamEvent::Reasoning(dt))).await;
+                        }
+                        if !dc.is_empty() {
+                            let _ = tx.send(Ok(StreamEvent::Content(dc))).await;
+                        }
                     }
-                    if !dc.is_empty() {
-                        let _ = tx.send(Ok(StreamEvent::Content(dc))).await;
+                    Err(error) => {
+                        let _ = tx.send(Err(error)).await;
+                        return;
                     }
                 }
             }
@@ -959,6 +989,63 @@ mod tests {
     use super::{DeepSeekProvider, PowChallenge, SseAccumulator};
     use base64::Engine as _;
     use serde_json::{json, Value};
+
+    #[test]
+    fn parses_rate_limits_from_http_and_sse_without_treating_403_as_retryable() {
+        use super::{
+            read_retry_after, response_error, Duration, HeaderMap, HeaderValue, ProviderError,
+            RateLimitScope,
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert("retry-after", HeaderValue::from_static("42"));
+        let retry_after = read_retry_after(&headers);
+        assert_eq!(retry_after, Some(Duration::from_secs(42)));
+        let date = (chrono::Utc::now() + chrono::Duration::minutes(2))
+            .format("%a, %d %b %Y %H:%M:%S GMT")
+            .to_string();
+        headers.insert("retry-after", HeaderValue::from_str(&date).unwrap());
+        assert!((118..=120).contains(&read_retry_after(&headers).unwrap().as_secs()));
+        assert!(matches!(
+            response_error(429, "rate limited".into(), retry_after),
+            ProviderError::RateLimited {
+                code: 429,
+                scope: RateLimitScope::Provider,
+                ..
+            }
+        ));
+        assert!(matches!(
+            response_error(
+                403,
+                r#"{"code":40003,"msg":"INVALID_TOKEN"}"#.into(),
+                retry_after
+            ),
+            ProviderError::RateLimited {
+                code: 40003,
+                scope: RateLimitScope::Profile,
+                ..
+            }
+        ));
+        assert!(matches!(
+            response_error(403, r#"{"msg":"session expired"}"#.into(), retry_after),
+            ProviderError::Forbidden
+        ));
+        let mut accumulator = SseAccumulator {
+            retry_after,
+            ..Default::default()
+        };
+        let error = accumulator
+            .feed_line(r#"data:{"error":{"code":"40003"}}"#)
+            .unwrap_err();
+        assert_eq!(error.retry_after(), retry_after);
+        assert_eq!(error.rate_limit_scope(), RateLimitScope::Profile);
+        assert!(accumulator
+            .feed_line(r#"data: {"v":"40003 INVALID_TOKEN"}"#)
+            .is_ok());
+        assert!(matches!(
+            accumulator.feed_line(r#"data: {"code":40001,"msg":"invalid parent message id"}"#),
+            Err(ProviderError::SessionExpired)
+        ));
+    }
 
     #[test]
     fn solve_pow_challenge_succeeds() {

@@ -10,8 +10,10 @@ use crate::openai::ChatMessage;
 
 const MAX_HISTORY_TURNS: usize = 50;
 
+type SessionLocks = HashMap<(String, String), Arc<AsyncMutex<()>>>;
+
 pub struct VirtualSessionManager {
-    session_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    session_locks: Mutex<SessionLocks>,
 }
 
 impl Default for VirtualSessionManager {
@@ -27,21 +29,13 @@ impl VirtualSessionManager {
         }
     }
 
-    pub fn get_lock(&self, session_id: &str) -> Arc<AsyncMutex<()>> {
+    pub fn get_lock(&self, api_key_hash: &str, session_id: &str) -> Arc<AsyncMutex<()>> {
         let mut locks = self.session_locks.lock().unwrap_or_else(|e| e.into_inner());
         if locks.len() >= 2000 {
-            let unlocked: Vec<String> = locks
-                .iter()
-                .filter(|(_, l)| l.try_lock().is_ok())
-                .take(500)
-                .map(|(k, _)| k.clone())
-                .collect();
-            for k in unlocked {
-                locks.remove(&k);
-            }
+            locks.retain(|_, lock| Arc::strong_count(lock) > 1);
         }
         locks
-            .entry(session_id.to_string())
+            .entry((api_key_hash.to_owned(), session_id.to_owned()))
             .or_insert_with(|| Arc::new(AsyncMutex::new(())))
             .clone()
     }
