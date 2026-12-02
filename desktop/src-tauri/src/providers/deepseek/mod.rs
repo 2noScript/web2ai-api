@@ -956,7 +956,33 @@ impl Provider for DeepSeekProvider {
 
 #[cfg(test)]
 mod tests {
-    use super::SseAccumulator;
+    use super::{DeepSeekProvider, PowChallenge, SseAccumulator};
+    use base64::Engine as _;
+    use serde_json::{json, Value};
+
+    #[test]
+    fn solve_pow_challenge_succeeds() {
+        let challenge = PowChallenge {
+            algorithm: "DeepSeekHashV1".to_string(),
+            challenge: "5515fd712f7838c2f3af05d28bc194870b68f1a9f47cea1dd52523cd579e4e99"
+                .to_string(),
+            salt: "testsalt1234".to_string(),
+            expire_at: json!(1795536000000_i64),
+            difficulty: 100.0,
+            signature: "testsig".to_string(),
+            target_path: "/api/v0/chat/completion".to_string(),
+        };
+
+        let encoded =
+            DeepSeekProvider::solve_pow_challenge(&challenge).expect("pow solve should succeed");
+
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(&encoded)
+            .expect("base64 answer");
+        let payload: Value = serde_json::from_slice(&decoded).expect("valid answer json");
+        assert_eq!(payload["algorithm"], "DeepSeekHashV1");
+        assert_eq!(payload["answer"].as_i64(), Some(42));
+    }
 
     #[test]
     fn reasoner_think_fragments_never_leak_into_content() {
