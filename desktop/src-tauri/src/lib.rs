@@ -7,6 +7,7 @@ pub mod providers;
 pub mod server;
 pub mod session;
 pub mod structured_output;
+pub mod tool_calling;
 
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
@@ -20,7 +21,7 @@ use providers::{ProviderCredentials, ProviderRegistry};
 use serde::Serialize;
 use serde_json::Map;
 use tauri::Emitter;
-use server::{run_http_server, AppState};
+use server::{serve_http_listener, AppState};
 use session::VirtualSessionManager;
 use tauri::{
     menu::{Menu, MenuItem},
@@ -77,25 +78,28 @@ fn resolve_db_path(app: &tauri::App) -> PathBuf {
     target_db
 }
 
-fn start_embedded_server(manager: &ServerManager) {
+fn start_embedded_server(manager: &ServerManager) -> Result<(), String> {
     let mut guard = manager.shutdown_tx.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.is_some() {
-        return;
+    if guard.as_ref().is_some_and(|tx| !tx.is_closed()) {
+        return Ok(());
     }
-
-    let (tx, rx) = watch::channel(false);
-    *guard = Some(tx);
 
     let addr: SocketAddr = format!("{BACKEND_HOST}:{BACKEND_PORT}")
         .parse()
         .expect("valid socket addr");
+    // Bind before reporting success, so permission/port errors reach the UI.
+    let listener = tauri::async_runtime::block_on(tokio::net::TcpListener::bind(addr))
+        .map_err(|err| format!("Cannot start API at {BACKEND_URL}: {err}"))?;
+    let (tx, rx) = watch::channel(false);
+    *guard = Some(tx);
     let state = manager.app_state.clone();
 
     tauri::async_runtime::spawn(async move {
-        if let Err(err) = run_http_server(addr, state, rx).await {
+        if let Err(err) = serve_http_listener(listener, state, rx).await {
             eprintln!("[web2ai] Embedded Rust HTTP server error: {err}");
         }
     });
+    Ok(())
 }
 
 fn stop_embedded_server(manager: &ServerManager) {
@@ -110,7 +114,7 @@ fn get_backend_status(manager: tauri::State<'_, ServerManager>) -> BackendStatus
     let managed = manager
         .shutdown_tx
         .lock()
-        .map(|g| g.is_some())
+        .map(|g| g.as_ref().is_some_and(|tx| !tx.is_closed()))
         .unwrap_or(false);
 
     BackendStatus {
@@ -125,14 +129,14 @@ fn get_backend_status(manager: tauri::State<'_, ServerManager>) -> BackendStatus
 fn restart_backend(manager: tauri::State<'_, ServerManager>) -> Result<BackendStatus, String> {
     stop_embedded_server(&manager);
     std::thread::sleep(Duration::from_millis(150));
-    start_embedded_server(&manager);
+    start_embedded_server(&manager)?;
     std::thread::sleep(Duration::from_millis(150));
     Ok(get_backend_status(manager))
 }
 
 #[tauri::command]
 fn start_backend(manager: tauri::State<'_, ServerManager>) -> Result<BackendStatus, String> {
-    start_embedded_server(&manager);
+    start_embedded_server(&manager)?;
     std::thread::sleep(Duration::from_millis(150));
     Ok(get_backend_status(manager))
 }
@@ -650,9 +654,11 @@ fn set_macos_dock_icon() {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    eprintln!("[web2ai] Initializing providers");
     let provider_registry = Arc::new(
         ProviderRegistry::with_defaults().expect("failed to initialize Rust provider registry"),
     );
+    eprintln!("[web2ai] Building desktop application");
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
@@ -660,6 +666,7 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(provider_registry.clone())
         .setup(move |app| {
+            eprintln!("[web2ai] Desktop setup started");
             let db_path = resolve_db_path(app);
             let data_dir = db_path
                 .parent()
@@ -685,7 +692,9 @@ pub fn run() {
                 data_dir,
             };
 
-            start_embedded_server(&server_manager);
+            if let Err(err) = start_embedded_server(&server_manager) {
+                eprintln!("[web2ai] {err}");
+            }
 
             // Restore persisted pet settings & window state from SQLite
             if let Ok(Some(react_val)) = database.get_setting("pet_react_traffic") {
@@ -761,7 +770,9 @@ pub fn run() {
                         let manager = app.state::<ServerManager>();
                         stop_embedded_server(&manager);
                         std::thread::sleep(Duration::from_millis(150));
-                        start_embedded_server(&manager);
+                        if let Err(err) = start_embedded_server(&manager) {
+                            eprintln!("[web2ai] {err}");
+                        }
                     }
                     "quit" => {
                         let manager = app.state::<ServerManager>();

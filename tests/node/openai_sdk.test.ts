@@ -4,6 +4,7 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import OpenAI from "openai";
+import vision from "../fixtures/vision_red.json";
 
 function resolveApiKey(): string {
   const fromEnv = process.env.WEB2AI_API_KEY?.trim();
@@ -196,6 +197,17 @@ describe("Web2AI OpenAI Node/TS SDK Compatibility", () => {
     const parsed = JSON.parse(merged) as { name: string; country: string };
     expect(typeof parsed.name).toBe("string");
     expect(typeof parsed.country).toBe("string");
+  });
+
+  test("vision uploads an inline image and identifies its dominant color", async () => {
+    const response = await makeClient().chat.completions.create({
+      model:"deepseek:deepseek-chat",
+      messages:[{role:"user",content:[
+        {type:"text",text:"What is the dominant color in this image? Reply with a single English color word."},
+        {type:"image_url",image_url:{url:vision.data_url}},
+      ]}],
+    });
+    expect(response.choices[0].message.content?.toLowerCase()).toMatch(/\bred\b/);
   });
 
   test("multi-turn X-Session-Id switches cleanly between JSON and plain text", async () => {

@@ -314,3 +314,14 @@ def test_complex_4_level_nested_pydantic_schema():
     assert any(e.env == "production" and e.ports[0].public is True for e in plan.environments)
     assert plan.rollback.enabled is True
     assert len(plan.tags) >= 1
+
+
+def test_vision_inline_image_dominant_color():
+    import re
+    fixture = json.loads((Path(__file__).parents[1] / "fixtures/vision_red.json").read_text())
+    with make_client() as client:
+        response = client.chat.completions.create(model="deepseek:deepseek-chat",messages=[{"role":"user","content":[
+            {"type":"text","text":"What is the dominant color in this image? Reply with a single English color word."},
+            {"type":"image_url","image_url":{"url":fixture["data_url"]}},
+        ]}])
+    assert re.search(r"\bred\b", (response.choices[0].message.content or "").lower())

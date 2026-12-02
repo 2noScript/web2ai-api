@@ -33,3 +33,6 @@ __pycache__/
 desktop/dist/
 desktop/src-tauri/target/
 desktop/src-tauri/gen/
+
+# Generated acceptance reports
+.test-results/

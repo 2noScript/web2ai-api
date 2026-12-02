@@ -30,3 +30,14 @@ cd tests/node && bun install && bun test
 # Python SDK
 cd tests/python && uv sync && uv run pytest -v
 ```
+
+
+## Tool calling without credentials or a TCP listener
+
+```bash
+./tests/run_tool_contract.sh
+```
+
+This builds the test-only `contract_gateway` binary (`--features test-support`), then runs the official Node.js and Python SDKs against the real Axum router through a stdio transport. Upstream model responses are scripted. The Python agent tests perform real file reads/writes and a verification subprocess inside temporary directories, for both JSON and streaming.
+
+These tests do not measure real-model tool selection. For opt-in live tests, run `test_tool_calling_live.py` with `WEB2AI_LIVE_SOURCE_DB` as described in [the tool calling guide](../docs/TOOL_CALLING.md). The existing `run_all.sh` remains the full live SDK regression suite.

@@ -71,7 +71,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/docs", get(docs_handler))
         .route("/openapi.json", get(openapi_handler))
         .route("/health", get(health_handler))
-        .route("/v1/profiles", get(list_profiles_handler).post(create_profile_handler))
+        .route(
+            "/v1/profiles",
+            get(list_profiles_handler).post(create_profile_handler),
+        )
         .route(
             "/v1/profiles/{id}",
             get(get_profile_handler)
@@ -87,11 +90,26 @@ pub fn build_router(state: AppState) -> Router {
                 .delete(delete_key_handler),
         )
         .route("/v1/models", get(list_all_models_handler))
-        .route("/v1/chat/completions", post(unified_chat_completions_handler))
-        .route("/v1/gateway/logs", get(get_gateway_logs_handler).delete(clear_gateway_logs_handler))
-        .route("/v1/settings/cache", get(get_cache_settings_handler).put(set_cache_settings_handler))
-        .route("/v1/pet/react-traffic", get(get_pet_react_handler).put(set_pet_react_handler))
-        .route("/v1/pet/custom", get(get_custom_pets_handler).put(set_custom_pets_handler))
+        .route(
+            "/v1/chat/completions",
+            post(unified_chat_completions_handler),
+        )
+        .route(
+            "/v1/gateway/logs",
+            get(get_gateway_logs_handler).delete(clear_gateway_logs_handler),
+        )
+        .route(
+            "/v1/settings/cache",
+            get(get_cache_settings_handler).put(set_cache_settings_handler),
+        )
+        .route(
+            "/v1/pet/react-traffic",
+            get(get_pet_react_handler).put(set_pet_react_handler),
+        )
+        .route(
+            "/v1/pet/custom",
+            get(get_custom_pets_handler).put(set_custom_pets_handler),
+        )
         .route("/v1/pet/state", get(get_pet_state_handler))
         .route("/v1/pet/selected", put(set_pet_selected_handler))
         .route("/v1/pet/sessions", post(create_pet_session_handler))
@@ -109,9 +127,17 @@ pub fn build_router(state: AppState) -> Router {
 pub async fn run_http_server(
     addr: SocketAddr,
     state: AppState,
-    mut shutdown_rx: watch::Receiver<bool>,
+    shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), std::io::Error> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
+    serve_http_listener(listener, state, shutdown_rx).await
+}
+
+pub async fn serve_http_listener(
+    listener: tokio::net::TcpListener,
+    state: AppState,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Result<(), std::io::Error> {
     let app = build_router(state);
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
@@ -175,13 +201,68 @@ async fn openapi_handler() -> impl IntoResponse {
                 }
             },
             "schemas": {
-                "ChatMessage": {
-                    "type": "object",
-                    "required": ["role", "content"],
+                "FunctionTool": {
+                    "type": "object", "required": ["type", "function"],
                     "properties": {
-                        "role": { "type": "string", "enum": ["system", "user", "assistant"] },
-                        "content": { "type": "string" }
+                        "type": {"type": "string", "enum": ["function"]},
+                        "function": {
+                            "type": "object", "required": ["name"],
+                            "properties": {
+                                "name": {"type": "string", "pattern": "^[a-zA-Z0-9_-]{1,64}$"},
+                                "description": {"type": "string"},
+                                "parameters": {"type": "object", "description": "Function arguments JSON Schema; strict mode supports a documented subset."},
+                                "strict": {"type": "boolean", "default": false}
+                            }
+                        }
                     }
+                },
+                "ToolCall": {
+                    "type": "object", "required": ["id", "type", "function"],
+                    "properties": {
+                        "id": {"type": "string"},
+                        "type": {"type": "string", "enum": ["function"]},
+                        "function": {"type": "object", "required": ["name", "arguments"], "properties": {
+                            "name": {"type": "string"}, "arguments": {"type": "string", "description": "JSON-encoded arguments object, not an object value."}
+                        }}
+                    }
+                },
+                "ToolChoice": {
+                    "oneOf": [
+                        {"type": "string", "enum": ["none", "auto", "required"]},
+                        {"type": "object", "required": ["type", "function"], "properties": {
+                            "type": {"type": "string", "enum": ["function"]},
+                            "function": {"type": "object", "required": ["name"], "properties": {"name": {"type": "string"}}}
+                        }}
+                    ]
+                },
+                "ChatMessage": {
+                    "type": "object", "required": ["role"],
+                    "description": "Assistant content may be null/omitted when tool_calls is nonempty. Tool results require string content and tool_call_id.",
+                    "properties": {
+                        "role": { "type": "string", "enum": ["system", "developer", "user", "assistant", "tool"] },
+                        "content": {"nullable": true, "oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "object"}}]},
+                        "name": {"type": "string"},
+                        "tool_calls": {"type": "array", "items": {"$ref": "#/components/schemas/ToolCall"}},
+                        "tool_call_id": {"type": "string"}
+                    }
+                },
+                "ChatCompletionResponse": {
+                    "type": "object", "required": ["id", "object", "created", "model", "choices", "usage"],
+                    "properties": {
+                        "id": {"type": "string"}, "object": {"type": "string", "enum": ["chat.completion"]},
+                        "created": {"type": "integer"}, "model": {"type": "string"},
+                        "choices": {"type": "array", "items": {"type": "object", "properties": {
+                            "index": {"type": "integer"}, "message": {"$ref": "#/components/schemas/ChatMessage"},
+                            "finish_reason": {"type": "string", "enum": ["stop", "length", "tool_calls", "content_filter"]}
+                        }}},
+                        "usage": {"type": "object"}
+                    }
+                },
+                "OpenAIError": {
+                    "type": "object", "properties": {"error": {"type": "object", "properties": {
+                        "message": {"type": "string"}, "type": {"type": "string"},
+                        "param": {"type": "string", "nullable": true}, "code": {"type": "string", "nullable": true}
+                    }}}
                 },
                 "ChatCompletionRequest": {
                     "type": "object",
@@ -193,6 +274,9 @@ async fn openapi_handler() -> impl IntoResponse {
                             "items": { "$ref": "#/components/schemas/ChatMessage" }
                         },
                         "stream": { "type": "boolean", "default": false },
+                        "tools": {"type": "array", "maxItems": 128, "items": {"$ref": "#/components/schemas/FunctionTool"}},
+                        "tool_choice": {"$ref": "#/components/schemas/ToolChoice"},
+                        "parallel_tool_calls": {"type": "boolean", "default": true},
                         "response_format": {
                             "type": "object",
                             "description": "OpenAI-compatible structured output constraint: text, json_object, or json_schema",
@@ -242,7 +326,8 @@ async fn openapi_handler() -> impl IntoResponse {
             "/v1/chat/completions": {
                 "post": {
                     "tags": ["OpenAI"],
-                    "summary": "Create chat completion (supports SSE streaming & X-Session-Id)",
+                    "summary": "Create chat completion with function tools, SSE and optional X-Session-Id",
+                    "description": "Function tools use validated text-to-tool adaptation. Tool SSE is buffered before emission. Agents execute tools; this gateway does not. JSON response_format with tools/tool transcripts is unsupported. Responses API and custom/built-in tools are outside this endpoint's supported scope.",
                     "security": [{ "BearerAuth": [] }],
                     "parameters": [
                         {
@@ -260,7 +345,16 @@ async fn openapi_handler() -> impl IntoResponse {
                             }
                         }
                     },
-                    "responses": { "200": { "description": "Chat completion or SSE stream" } }
+                    "responses": {
+                        "200": {"description": "Chat completion or SSE stream", "headers": {
+                            "x-web2ai-tool-retries": {"description": "Tool-output validation correction attempts for this request; excludes SDK retries and profile failover.", "schema": {"type": "integer", "minimum": 0}}
+                        }, "content": {
+                            "application/json": {"schema": {"$ref": "#/components/schemas/ChatCompletionResponse"}},
+                            "text/event-stream": {"schema": {"type": "string"}, "example": "data: {\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"}
+                        }},
+                        "400": {"description": "Invalid or unsupported tool configuration", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/OpenAIError"}}}},
+                        "502": {"description": "Upstream failure or invalid tool output after one correction attempt", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/OpenAIError"}}}}
+                    }
                 }
             },
             "/v1/profiles": {
@@ -562,10 +656,7 @@ async fn create_profile_handler(
     }
 }
 
-async fn get_profile_handler(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> Response {
+async fn get_profile_handler(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     match state.db.get_profile(&id) {
         Ok(Some(p)) => Json(p).into_response(),
         Ok(None) => (
@@ -596,10 +687,7 @@ async fn update_profile_handler(
     }
 }
 
-async fn delete_profile_handler(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> Response {
+async fn delete_profile_handler(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     match state.db.delete_profile(&id) {
         Ok(0) => (
             StatusCode::NOT_FOUND,
@@ -689,7 +777,9 @@ async fn rename_key_handler(
             .into_response();
     }
     match state.db.rename_api_key(&key, trimmed) {
-        Ok(true) => Json(json!({ "status": "updated", "key": key, "name": trimmed })).into_response(),
+        Ok(true) => {
+            Json(json!({ "status": "updated", "key": key, "name": trimmed })).into_response()
+        }
         Ok(false) => (
             StatusCode::NOT_FOUND,
             Json(json!({ "detail": "API key not found" })),
@@ -703,10 +793,7 @@ async fn rename_key_handler(
     }
 }
 
-async fn delete_key_handler(
-    State(state): State<AppState>,
-    Path(key): Path<String>,
-) -> Response {
+async fn delete_key_handler(State(state): State<AppState>, Path(key): Path<String>) -> Response {
     match state.db.delete_api_key(&key) {
         Ok(_) => Json(json!({ "status": "deleted", "key": key })).into_response(),
         Err(e) => (
@@ -722,27 +809,33 @@ async fn list_all_models_handler(State(state): State<AppState>) -> Response {
 }
 
 fn is_auth_disabled() -> bool {
-    if cfg!(debug_assertions) {
+    auth_disabled_for(
+        cfg!(debug_assertions),
+        &std::env::var("DISABLE_AUTH").unwrap_or_default(),
+        &std::env::var("REQUIRE_API_KEY").unwrap_or_default(),
+    )
+}
+
+fn auth_disabled_for(debug: bool, disable_auth: &str, require_key: &str) -> bool {
+    let require_key = require_key.to_ascii_lowercase();
+    // An explicit requirement must override debug defaults and DISABLE_AUTH.
+    if matches!(require_key.as_str(), "true" | "1" | "yes") {
+        return false;
+    }
+    if debug {
         return true;
     }
-    let disable_auth = std::env::var("DISABLE_AUTH")
-        .unwrap_or_default()
-        .to_lowercase();
-    if matches!(disable_auth.as_str(), "true" | "1" | "yes") {
-        return true;
-    }
-    let require_key = std::env::var("REQUIRE_API_KEY")
-        .unwrap_or_default()
-        .to_lowercase();
-    if matches!(require_key.as_str(), "false" | "0") {
-        return true;
-    }
-    // In release/production builds, API key authentication is REQUIRED by default.
-    false
+    matches!(
+        disable_auth.to_ascii_lowercase().as_str(),
+        "true" | "1" | "yes"
+    ) || matches!(require_key.as_str(), "false" | "0")
 }
 
 fn extract_api_key(headers: &HeaderMap) -> Option<String> {
-    if let Some(auth) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+    if let Some(auth) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
         if let Some(token) = auth.strip_prefix("Bearer ") {
             let trimmed = token.trim();
             if !trimmed.is_empty() {
@@ -761,8 +854,12 @@ fn extract_api_key(headers: &HeaderMap) -> Option<String> {
 async fn unified_chat_completions_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(mut request): Json<ChatCompletionRequest>,
+    payload: Result<Json<ChatCompletionRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
+    let mut request = match payload {
+        Ok(Json(request)) => request,
+        Err(error) => return (if error.status() == StatusCode::UNPROCESSABLE_ENTITY { StatusCode::BAD_REQUEST } else { error.status() }, Json(json!({"error": {"message": error.body_text(), "type": "invalid_request_error", "param": null, "code": "invalid_request_body"}}))).into_response(),
+    };
     let (provider, resolved_model) = match state.registry.resolve_model(&request.model) {
         Ok(pair) => pair,
         Err(message) => {
@@ -772,6 +869,7 @@ async fn unified_chat_completions_handler(
                     "error": {
                         "message": message,
                         "type": "invalid_request_error",
+                        "param": "model",
                         "code": "invalid_model"
                     }
                 })),
@@ -780,7 +878,17 @@ async fn unified_chat_completions_handler(
         }
     };
     request.model = resolved_model;
-    run_chat_completions(state, provider, headers, request).await
+    crate::chat_service::TOOL_ADAPTER_RETRIES
+        .scope(std::cell::Cell::new(0), async move {
+            let mut response = run_chat_completions(state, provider, headers, request).await;
+            let retries = crate::chat_service::TOOL_ADAPTER_RETRIES.with(|count| count.get());
+            response.headers_mut().insert(
+                "x-web2ai-tool-retries",
+                HeaderValue::from_str(&retries.to_string()).expect("integer header"),
+            );
+            response
+        })
+        .await
 }
 
 async fn run_chat_completions(
@@ -801,7 +909,8 @@ async fn run_chat_completions(
                 Json(json!({
                     "error": {
                         "message": "API key required. Set Authorization: Bearer <key> or X-Api-Key header.",
-                        "type": "auth_error",
+                        "type": "authentication_error",
+                        "param": null,
                         "code": "missing_api_key"
                     }
                 })),
@@ -814,7 +923,8 @@ async fn run_chat_completions(
                 Json(json!({
                     "error": {
                         "message": "Invalid or deactivated API key.",
-                        "type": "auth_error",
+                        "type": "authentication_error",
+                        "param": null,
                         "code": "invalid_api_key"
                     }
                 })),
@@ -831,6 +941,7 @@ async fn run_chat_completions(
                 "error": {
                     "message": msg,
                     "type": "invalid_request_error",
+                    "param": "response_format",
                     "code": "invalid_response_format"
                 }
             })),
@@ -838,10 +949,13 @@ async fn run_chat_completions(
             .into_response();
     }
 
+    if let Err(error) = crate::tool_calling::validate_request(&request) {
+        let error = crate::chat_service::ChatServiceError::from(error);
+        return (StatusCode::BAD_REQUEST, Json(error.to_json())).into_response();
+    }
+
     let api_key_hash = Some(Database::get_api_key_hash(&effective_key));
-    let header_sid = headers
-        .get("x-session-id")
-        .and_then(|v| v.to_str().ok());
+    let header_sid = headers.get("x-session-id").and_then(|v| v.to_str().ok());
     let session_id = state.session_manager.resolve_session_id(header_sid);
     let session_lock = state.session_manager.get_lock(&session_id);
     let _guard = session_lock.lock().await;
@@ -937,6 +1051,21 @@ async fn run_chat_completions(
         .await
         {
             Ok(completion) => {
+                if let Err(error) =
+                    state
+                        .db
+                        .save_session_data(&session_id, &session_data, api_key_hash.as_deref())
+                {
+                    let error = crate::chat_service::ChatServiceError::new(
+                        500,
+                        error.to_string(),
+                        "server_error",
+                        "db_error",
+                    );
+                    emit_pet_status(&state, "error", &model_label);
+                    return (StatusCode::INTERNAL_SERVER_ERROR, Json(error.to_json()))
+                        .into_response();
+                }
                 emit_pet_status(&state, "done", &model_label);
                 record_gateway_log(
                     &state,
@@ -950,11 +1079,6 @@ async fn run_chat_completions(
                         stream: false,
                         error: None,
                     },
-                );
-                let _ = state.db.save_session_data(
-                    &session_id,
-                    &session_data,
-                    api_key_hash.as_deref(),
                 );
                 let _ = state.db.prune_old_sessions();
                 let mut resp = Json(completion).into_response();
@@ -1025,7 +1149,10 @@ async fn set_cache_settings_handler(
     State(state): State<AppState>,
     Json(body): Json<UpdateCacheSettingsRequest>,
 ) -> Response {
-    match state.db.set_cache_settings(body.max_sessions, body.max_logs) {
+    match state
+        .db
+        .set_cache_settings(body.max_sessions, body.max_logs)
+    {
         Ok(settings) => {
             let stats = state.db.get_cache_stats().ok();
             Json(json!({
@@ -1056,9 +1183,10 @@ async fn set_pet_react_handler(
     Json(body): Json<SetPetReactRequest>,
 ) -> Json<serde_json::Value> {
     PET_REACT_TO_TRAFFIC.store(body.enabled, Ordering::Relaxed);
-    let _ = state
-        .db
-        .set_setting("pet_react_traffic", if body.enabled { "true" } else { "false" });
+    let _ = state.db.set_setting(
+        "pet_react_traffic",
+        if body.enabled { "true" } else { "false" },
+    );
     Json(json!({ "enabled": body.enabled }))
 }
 
@@ -1162,10 +1290,8 @@ async fn select_pet_session_handler(
     Path(session_id): Path<String>,
 ) -> Response {
     match state.db.select_pet_session(&session_id) {
-        Ok(messages) => {
-            Json(serde_json::json!({ "session_id": session_id, "messages": messages }))
-                .into_response()
-        }
+        Ok(messages) => Json(serde_json::json!({ "session_id": session_id, "messages": messages }))
+            .into_response(),
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "detail": err.to_string() })),
@@ -1237,10 +1363,8 @@ mod tests {
 
     #[tokio::test]
     async fn health_and_models_routes_work() {
-        let tmp = std::env::temp_dir().join(format!(
-            "uapi_test_{}.db",
-            uuid::Uuid::new_v4().simple()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("uapi_test_{}.db", uuid::Uuid::new_v4().simple()));
         let db = Arc::new(Database::open(&tmp).unwrap());
         let state = AppState {
             db,
@@ -1253,7 +1377,12 @@ mod tests {
 
         let res = app
             .clone()
-            .oneshot(Request::builder().uri("/health").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
@@ -1321,7 +1450,12 @@ mod tests {
         // 1. Health check
         let health_res = app
             .clone()
-            .oneshot(Request::builder().uri("/health").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(health_res.status(), StatusCode::OK);
@@ -1397,10 +1531,7 @@ mod tests {
     }
 
     impl MockDeepSeekProvider {
-        fn new(
-            replies: Vec<&str>,
-            stream_events: Vec<crate::providers::StreamEvent>,
-        ) -> Self {
+        fn new(replies: Vec<&str>, stream_events: Vec<crate::providers::StreamEvent>) -> Self {
             Self {
                 prompts: std::sync::Mutex::new(Vec::new()),
                 chat_replies: std::sync::Mutex::new(
@@ -1435,7 +1566,8 @@ mod tests {
             request: &ChatCompletionRequest,
             session_data: &mut serde_json::Map<String, serde_json::Value>,
             _attachments: &[crate::session::ImageAttachment],
-        ) -> Result<crate::openai::ChatCompletionResponse, crate::providers::ProviderError> {
+        ) -> Result<crate::openai::ChatCompletionResponse, crate::providers::ProviderError>
+        {
             let prompt = request
                 .messages
                 .last()
@@ -1476,20 +1608,22 @@ mod tests {
                 .unwrap_or("")
                 .to_string();
             self.prompts.lock().unwrap().push(prompt);
-            let events: Vec<Result<crate::providers::StreamEvent, crate::providers::ProviderError>> =
-                self.stream_events
-                    .lock()
-                    .unwrap()
-                    .clone()
-                    .into_iter()
-                    .map(Ok)
-                    .collect();
+            let events: Vec<
+                Result<crate::providers::StreamEvent, crate::providers::ProviderError>,
+            > = self
+                .stream_events
+                .lock()
+                .unwrap()
+                .clone()
+                .into_iter()
+                .map(Ok)
+                .collect();
             Ok(Box::pin(futures::stream::iter(events)))
         }
     }
 
     fn setup_mock_app(
-        mock: Arc<MockDeepSeekProvider>,
+        mock: Arc<dyn crate::providers::Provider>,
     ) -> (axum::Router, Arc<Database>, String, std::path::PathBuf) {
         let tmp = std::env::temp_dir().join(format!(
             "web2ai_struct_test_{}.db",
@@ -1542,7 +1676,9 @@ mod tests {
             .unwrap();
 
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
-        let bytes = axum::body::to_bytes(res.into_body(), 64 * 1024).await.unwrap();
+        let bytes = axum::body::to_bytes(res.into_body(), 64 * 1024)
+            .await
+            .unwrap();
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["error"]["type"], "invalid_request_error");
         assert_eq!(body["error"]["code"], "invalid_response_format");
@@ -1580,7 +1716,9 @@ mod tests {
             .unwrap();
 
         assert_eq!(res.status(), StatusCode::OK);
-        let bytes = axum::body::to_bytes(res.into_body(), 64 * 1024).await.unwrap();
+        let bytes = axum::body::to_bytes(res.into_body(), 64 * 1024)
+            .await
+            .unwrap();
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert!(body["id"].as_str().unwrap().starts_with("chatcmpl-"));
         assert_eq!(body["object"], "chat.completion");
@@ -1659,12 +1797,17 @@ mod tests {
             .unwrap();
 
         assert_eq!(res.status(), StatusCode::OK);
-        let bytes = axum::body::to_bytes(res.into_body(), 64 * 1024).await.unwrap();
+        let bytes = axum::body::to_bytes(res.into_body(), 64 * 1024)
+            .await
+            .unwrap();
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         let parsed: serde_json::Value =
             serde_json::from_str(body["choices"][0]["message"]["content"].as_str().unwrap())
                 .unwrap();
-        assert_eq!(parsed, serde_json::json!({ "title": "Rust Book", "price": 29.99 }));
+        assert_eq!(
+            parsed,
+            serde_json::json!({ "title": "Rust Book", "price": 29.99 })
+        );
 
         let prompts = mock.recorded_prompts();
         assert_eq!(prompts.len(), 2);
@@ -1713,7 +1856,9 @@ mod tests {
             .unwrap();
 
         assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
-        let bytes = axum::body::to_bytes(res.into_body(), 64 * 1024).await.unwrap();
+        let bytes = axum::body::to_bytes(res.into_body(), 64 * 1024)
+            .await
+            .unwrap();
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["error"]["code"], "invalid_json_output");
         assert!(db.get_session_data("sess_fail_hist").unwrap().is_none());
@@ -1828,7 +1973,10 @@ mod tests {
         assert!(saw_stop);
         assert!(saw_done);
         let parsed: serde_json::Value = serde_json::from_str(&content_acc).unwrap();
-        assert_eq!(parsed, serde_json::json!({ "city": "Hanoi", "pop": 8500000 }));
+        assert_eq!(
+            parsed,
+            serde_json::json!({ "city": "Hanoi", "pop": 8500000 })
+        );
 
         let saved = db.get_session_data("sess_stream_json").unwrap().unwrap();
         assert_eq!(saved["deepseek_chat_session_id"], "ds_stream_1");
@@ -1971,9 +2119,14 @@ mod tests {
             .to_string();
         assert!(!sid.is_empty());
         let json_body: serde_json::Value = resp.json().await.unwrap();
-        let content = json_body["choices"][0]["message"]["content"].as_str().unwrap();
+        let content = json_body["choices"][0]["message"]["content"]
+            .as_str()
+            .unwrap();
         let parsed: serde_json::Value = serde_json::from_str(content).unwrap();
-        assert_eq!(parsed, serde_json::json!({ "ok": true, "items": ["a", "b"] }));
+        assert_eq!(
+            parsed,
+            serde_json::json!({ "ok": true, "items": ["a", "b"] })
+        );
 
         // 2. Stream json_schema via real HTTP socket
         let stream_resp = client
@@ -2010,16 +2163,23 @@ mod tests {
 
         let mut merged = String::new();
         for line in raw_sse.lines() {
-            let Some(data) = line.strip_prefix("data:") else { continue; };
+            let Some(data) = line.strip_prefix("data:") else {
+                continue;
+            };
             let data = data.trim();
-            if data.is_empty() || data == "[DONE]" { continue; }
+            if data.is_empty() || data == "[DONE]" {
+                continue;
+            }
             let chunk: serde_json::Value = serde_json::from_str(data).unwrap();
             if let Some(c) = chunk["choices"][0]["delta"]["content"].as_str() {
                 merged.push_str(c);
             }
         }
         let parsed_stream: serde_json::Value = serde_json::from_str(&merged).unwrap();
-        assert_eq!(parsed_stream, serde_json::json!({ "status": "ready", "count": 3 }));
+        assert_eq!(
+            parsed_stream,
+            serde_json::json!({ "status": "ready", "count": 3 })
+        );
 
         server_task.abort();
         let _ = std::fs::remove_file(tmp);
@@ -2126,7 +2286,8 @@ mod tests {
                 request: &ChatCompletionRequest,
                 _session_data: &mut serde_json::Map<String, serde_json::Value>,
                 _attachments: &[crate::session::ImageAttachment],
-            ) -> Result<crate::openai::ChatCompletionResponse, crate::providers::ProviderError> {
+            ) -> Result<crate::openai::ChatCompletionResponse, crate::providers::ProviderError>
+            {
                 if credentials.token.as_deref() == Some("tok_spam") {
                     return Err(crate::providers::ProviderError::Other(
                         r#"create_chat_session error: {"code":40003,"data":null,"msg":"INVALID_TOKEN"}"#
@@ -2146,7 +2307,8 @@ mod tests {
                 _request: &ChatCompletionRequest,
                 _session_data: &serde_json::Map<String, serde_json::Value>,
                 _attachments: &[crate::session::ImageAttachment],
-            ) -> Result<crate::providers::ProviderStream, crate::providers::ProviderError> {
+            ) -> Result<crate::providers::ProviderStream, crate::providers::ProviderError>
+            {
                 unreachable!()
             }
         }
@@ -2207,7 +2369,9 @@ mod tests {
             .unwrap();
 
         assert_eq!(res.status(), StatusCode::OK);
-        let bytes = axum::body::to_bytes(res.into_body(), 64 * 1024).await.unwrap();
+        let bytes = axum::body::to_bytes(res.into_body(), 64 * 1024)
+            .await
+            .unwrap();
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(
             body["choices"][0]["message"]["content"],
@@ -2221,4 +2385,5 @@ mod tests {
 
         let _ = std::fs::remove_file(tmp);
     }
+    include!("tool_contract_tests.rs");
 }

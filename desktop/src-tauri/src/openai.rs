@@ -7,6 +7,48 @@ pub struct ChatMessage {
     pub role: String,
     #[serde(default)]
     pub content: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCall>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FunctionCall {
+    pub name: String,
+    pub arguments: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ToolCall {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub function: FunctionCall,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FunctionDefinition {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default = "default_parameters")]
+    pub parameters: Value,
+    #[serde(default)]
+    pub strict: Option<bool>,
+}
+
+fn default_parameters() -> Value {
+    serde_json::json!({"type": "object", "properties": {}, "required": [], "additionalProperties": false})
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolDefinition {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub function: FunctionDefinition,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -39,7 +81,9 @@ impl ResponseFormat {
                 return Err("response_format.json_schema.name must be a non-empty string.".into());
             }
             if !json_schema.schema.is_object() && !json_schema.schema.is_boolean() {
-                return Err("response_format.json_schema.schema must be a JSON Schema object.".into());
+                return Err(
+                    "response_format.json_schema.schema must be a JSON Schema object.".into(),
+                );
             }
             jsonschema::validator_for(&json_schema.schema)
                 .map_err(|e| format!("Invalid response_format.json_schema.schema: {e}"))?;
@@ -60,6 +104,14 @@ pub struct ChatCompletionRequest {
     pub max_tokens: Option<u32>,
     #[serde(default)]
     pub response_format: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<ToolDefinition>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_choice: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallel_tool_calls: Option<bool>,
+    #[serde(default, flatten)]
+    pub extra: serde_json::Map<String, Value>,
 }
 
 impl ChatCompletionRequest {
@@ -73,18 +125,18 @@ impl ChatCompletionRequest {
         let obj = raw
             .as_object()
             .ok_or_else(|| "response_format must be a JSON object.".to_string())?;
-        let fmt_type = obj
-            .get("type")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| "response_format.type must be 'text', 'json_object', or 'json_schema'.".to_string())?;
+        let fmt_type = obj.get("type").and_then(|v| v.as_str()).ok_or_else(|| {
+            "response_format.type must be 'text', 'json_object', or 'json_schema'.".to_string()
+        })?;
 
         let parsed = match fmt_type {
             "text" => ResponseFormat::Text,
             "json_object" => ResponseFormat::JsonObject,
             "json_schema" => {
-                let raw_schema = obj
-                    .get("json_schema")
-                    .ok_or_else(|| "response_format.json_schema is required when type is 'json_schema'.".to_string())?;
+                let raw_schema = obj.get("json_schema").ok_or_else(|| {
+                    "response_format.json_schema is required when type is 'json_schema'."
+                        .to_string()
+                })?;
                 let cfg: JsonSchemaConfig = serde_json::from_value(raw_schema.clone())
                     .map_err(|e| format!("Invalid response_format.json_schema: {e}"))?;
                 ResponseFormat::JsonSchema { json_schema: cfg }
@@ -110,9 +162,11 @@ pub struct Usage {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResponseMessage {
     pub role: String,
-    pub content: String,
+    pub content: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCall>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -158,8 +212,9 @@ impl ChatCompletionResponse {
                 index: 0,
                 message: ResponseMessage {
                     role: "assistant".to_string(),
-                    content: content.into(),
+                    content: Some(content.into()),
                     reasoning_content,
+                    tool_calls: None,
                 },
                 finish_reason: "stop".to_string(),
             }],

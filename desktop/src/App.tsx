@@ -80,9 +80,11 @@ export default function App() {
   const [hasAvailableUpdate, setHasAvailableUpdate] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [serverToggling, setServerToggling] = useState(false);
+  const [serverError, setServerError] = useState<string | null>(null);
 
   const handleToggleServer = async () => {
     setServerToggling(true);
+    setServerError(null);
     try {
       const isOnline = health?.status === "ok";
       const status = await invoke<{ running: boolean }>(
@@ -96,8 +98,8 @@ export default function App() {
       } else {
         setHealth(null);
       }
-    } catch {
-      // Ignore outside Tauri
+    } catch (error) {
+      setServerError(error instanceof Error ? error.message : String(error));
     } finally {
       setServerToggling(false);
     }
@@ -854,6 +856,11 @@ export default function App() {
                 />
               </div>
             </div>
+            {serverError && (
+              <p role="alert" className="mb-2 break-words text-[11px] text-destructive">
+                {serverError}
+              </p>
+            )}
             <div className="space-y-1 text-[11px] text-muted-foreground">
               <div className="flex justify-between">
                 <span>DeepSeek</span>

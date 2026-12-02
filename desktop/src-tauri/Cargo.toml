@@ -1,6 +1,6 @@
 [package]
 name = "web2ai-desktop"
-version = "0.1.11"
+version = "0.1.12"
 description = "Web2AI API Desktop Application"
 authors = ["Web2AI"]
 edition = "2021"
@@ -10,6 +10,14 @@ default-run = "web2ai"
 name = "web2ai"
 path = "src/main.rs"
 
+[[bin]]
+name = "contract_gateway"
+path = "../../tests/support/contract_gateway.rs"
+required-features = ["test-support"]
+
+[features]
+test-support = ["dep:tower"]
+
 [lib]
 name = "web2ai_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
@@ -18,6 +26,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+tower = { version = "0.5", features = ["util"], optional = true }
 tauri = { version = "2", features = ["tray-icon", "macos-private-api"] }
 tauri-plugin-opener = "2"
 tauri-plugin-process = "2"

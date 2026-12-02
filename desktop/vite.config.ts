@@ -12,7 +12,7 @@ export default defineConfig({
     },
   },
   server: {
-    port: 5288,
+    port: 5290,
     strictPort: true,
     proxy: {
       "/health": "http://127.0.0.1:8088",

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
@@ -8,7 +8,6 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use crate::openai::ChatMessage;
 
-const DEDUP_LEN: usize = 80;
 const MAX_HISTORY_TURNS: usize = 50;
 
 pub struct VirtualSessionManager {
@@ -183,82 +182,134 @@ pub async fn extract_images(
     results
 }
 
-fn msg_fingerprint(role: &str, content: &str) -> String {
-    let prefix: String = content.chars().take(DEDUP_LEN).collect();
-    format!("{role}:{prefix}")
+/// Full client histories are authoritative. Incremental batches merge only by exact,
+/// ordered overlap; equal user text in a new turn is still a distinct message.
+pub fn sync_full_history(
+    messages: &[ChatMessage],
+    session_data: &mut Map<String, Value>,
+) -> Vec<Value> {
+    let incoming: Vec<Value> = messages
+        .iter()
+        .map(|m| serde_json::to_value(m).expect("serializable message"))
+        .collect();
+    let mut history = session_data
+        .get("history")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    // Normalize old text-only messages through the current schema for overlap comparisons.
+    for item in &mut history {
+        if let Ok(message) = serde_json::from_value::<ChatMessage>(item.clone()) {
+            *item = serde_json::to_value(message).expect("serializable message");
+        }
+    }
+    let full = incoming.len() > 1
+        && incoming
+            .first()
+            .is_some_and(|m| matches!(m["role"].as_str(), Some("system" | "developer" | "user")));
+    if full {
+        history = incoming;
+    } else {
+        let overlap = if incoming.len() == 1 && incoming[0]["role"] == "user" {
+            0
+        } else {
+            (1..=incoming.len().min(history.len()))
+                .rev()
+                .find(|&n| history[history.len() - n..] == incoming[..n])
+                .unwrap_or(0)
+        };
+        history.extend(incoming.into_iter().skip(overlap));
+    }
+    session_data.insert("history".into(), Value::Array(history.clone()));
+    history
+}
+
+fn compact_history(session_data: &mut Map<String, Value>) {
+    let Some(history) = session_data
+        .get_mut("history")
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    if history.len() <= MAX_HISTORY_TURNS {
+        return;
+    }
+    // Cut only at user boundaries, so an assistant call and all its results stay together.
+    let target = history.len() - MAX_HISTORY_TURNS;
+    if let Some(start) = (target..history.len()).find(|&i| history[i]["role"] == "user") {
+        let mut retained: Vec<Value> = history[..start]
+            .iter()
+            .filter(|m| m["role"] == "system" || m["role"] == "developer")
+            .cloned()
+            .collect();
+        retained.extend_from_slice(&history[start..]);
+        *history = retained;
+    }
 }
 
 pub fn sync_and_get_history(
     messages: &[ChatMessage],
     session_data: &mut Map<String, Value>,
 ) -> Vec<(String, String)> {
-    let mut history: Vec<(String, String)> = session_data
-        .get("history")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|item| {
-                    let r = item.get("role")?.as_str()?.to_string();
-                    let c = item.get("content")?.as_str()?.to_string();
-                    Some((r, c))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let mut existing: HashSet<String> = history
-        .iter()
-        .map(|(r, c)| msg_fingerprint(r, c))
-        .collect();
-
-    for msg in messages {
-        if msg.role.is_empty() || msg.content.is_none() {
-            continue;
-        }
-        let text = extract_text(msg.content.as_ref());
-        let fp = msg_fingerprint(&msg.role, &text);
-        if existing.contains(&fp) {
-            continue;
-        }
-        existing.insert(fp);
-        history.push((msg.role.clone(), text));
-    }
-
-    if history.len() > MAX_HISTORY_TURNS {
-        let start = history.len() - MAX_HISTORY_TURNS;
-        history = history.split_off(start);
-    }
-
-    let json_hist: Vec<Value> = history
-        .iter()
-        .map(|(r, c)| json!({ "role": r, "content": c }))
-        .collect();
-    session_data.insert("history".to_string(), Value::Array(json_hist));
+    let history = sync_full_history(messages, session_data);
+    compact_history(session_data);
     history
+        .iter()
+        .map(|m| {
+            (
+                m["role"].as_str().unwrap_or("user").to_string(),
+                extract_text(m.get("content")),
+            )
+        })
+        .collect()
+}
+
+pub fn append_response(
+    session_data: &mut Map<String, Value>,
+    message: &crate::openai::ResponseMessage,
+) {
+    let mut arr = session_data
+        .get("history")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    // Reasoning is a response extension, not part of the portable tool transcript.
+    arr.push(json!({"role": "assistant", "content": message.content}));
+    if let Some(calls) = &message.tool_calls {
+        arr.last_mut().unwrap()["tool_calls"] =
+            serde_json::to_value(calls).expect("serializable calls");
+    }
+    session_data.insert("history".into(), Value::Array(arr));
+    compact_history(session_data);
 }
 
 pub fn append_assistant_message(session_data: &mut Map<String, Value>, content: &str) {
     if content.is_empty() {
         return;
     }
-    let mut arr = session_data
-        .get("history")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    arr.push(json!({ "role": "assistant", "content": content }));
-    session_data.insert("history".to_string(), Value::Array(arr));
+    append_response(
+        session_data,
+        &crate::openai::ResponseMessage {
+            role: "assistant".into(),
+            content: Some(content.into()),
+            reasoning_content: None,
+            tool_calls: None,
+        },
+    );
 }
 
-pub fn format_prompt_with_history(history: &[(String, String)], current_user_prompt: &str) -> String {
+pub fn format_prompt_with_history(
+    history: &[(String, String)],
+    current_user_prompt: &str,
+) -> String {
     let system_msgs: Vec<&str> = history
         .iter()
-        .filter(|(r, _)| r == "system")
+        .filter(|(r, _)| r == "system" || r == "developer")
         .map(|(_, c)| c.as_str())
         .collect();
     let mut prior: Vec<(&str, &str)> = history
         .iter()
-        .filter(|(r, _)| r != "system")
+        .filter(|(r, _)| r != "system" && r != "developer")
         .map(|(r, c)| (r.as_str(), c.as_str()))
         .collect();
 
@@ -276,7 +327,11 @@ pub fn format_prompt_with_history(history: &[(String, String)], current_user_pro
         let lines: Vec<String> = prior
             .iter()
             .map(|(r, c)| {
-                let label = if *r == "assistant" { "Assistant" } else { "User" };
+                let label = if *r == "assistant" {
+                    "Assistant"
+                } else {
+                    "User"
+                };
                 format!("{label}: {c}")
             })
             .collect();
@@ -287,4 +342,59 @@ pub fn format_prompt_with_history(history: &[(String, String)], current_user_pro
     }
     sections.push(format!("[Current message]\n{current_user_prompt}"));
     sections.join("\n\n")
+}
+
+#[cfg(test)]
+mod tool_history_tests {
+    use super::*;
+    fn messages(value: Value) -> Vec<ChatMessage> {
+        serde_json::from_value(value).unwrap()
+    }
+    #[test]
+    fn repeated_user_text_is_not_lost_and_full_history_is_authoritative() {
+        let mut session = Map::new();
+        let same = messages(json!([{"role":"user","content":"same"}]));
+        sync_full_history(&same, &mut session);
+        append_assistant_message(&mut session, "ok");
+        assert_eq!(sync_full_history(&same, &mut session).len(), 3);
+        let full = messages(
+            json!([{"role":"user","content":"same"},{"role":"assistant","content":"ok"},{"role":"user","content":"same"}]),
+        );
+        assert_eq!(sync_full_history(&full, &mut session).len(), 3);
+        assert_eq!(sync_full_history(&full, &mut session).len(), 3);
+    }
+    #[test]
+    fn long_common_prefixes_and_incremental_tool_batches_survive() {
+        let mut session = Map::new();
+        let prefix = "a".repeat(100);
+        sync_full_history(
+            &messages(json!([{"role":"user","content":format!("{prefix}1")} ])),
+            &mut session,
+        );
+        sync_full_history(
+            &messages(json!([{"role":"user","content":format!("{prefix}2")} ])),
+            &mut session,
+        );
+        assert_eq!(session["history"].as_array().unwrap().len(), 2);
+        let batch = messages(
+            json!([{"role":"tool","tool_call_id":"a","content":"same"},{"role":"tool","tool_call_id":"b","content":"same"}]),
+        );
+        assert_eq!(sync_full_history(&batch, &mut session).len(), 4);
+        assert_eq!(sync_full_history(&batch, &mut session).len(), 4);
+    }
+    #[test]
+    fn compaction_keeps_call_result_groups_and_system_messages() {
+        let mut session = Map::new();
+        let mut history = vec![json!({"role":"system","content":"rules"})];
+        for i in 0..30 {
+            history.extend([json!({"role":"user","content":format!("{i}")}), json!({"role":"assistant","content":null,"tool_calls":[{"id":format!("call_{i}"),"type":"function","function":{"name":"x","arguments":"{}"}}]}), json!({"role":"tool","tool_call_id":format!("call_{i}"),"content":"ok"})]);
+        }
+        session.insert("history".into(), json!(history));
+        compact_history(&mut session);
+        let compacted = session["history"].as_array().unwrap();
+        assert_eq!(compacted[0]["role"], "system");
+        assert_eq!(compacted[1]["role"], "user");
+        crate::tool_calling::validate_history(compacted).unwrap();
+        assert!(compacted.len() <= MAX_HISTORY_TURNS + 1);
+    }
 }
