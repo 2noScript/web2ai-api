@@ -25,6 +25,7 @@ import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { apiUrl, openApiDocs } from "@/lib/api";
+import { formatUpdateError } from "@/lib/updater";
 import { petBridge } from "@/hooks/use-pet-bridge";
 import { useSelectedPet } from "@/hooks/use-selected-pet";
 import { KeysTab, type ApiKeyItem } from "@/components/tabs/keys-tab";
@@ -75,8 +76,9 @@ export default function App() {
     syncFromServerOnMount: true,
   });
   const [previewPetStatus, setPreviewPetStatus] = useState<PetStatus>("idle");
-  const [appVersion, setAppVersion] = useState("0.1.1");
+  const [appVersion, setAppVersion] = useState("0.1.12");
   const [updateStatus, setUpdateStatus] = useState<string | null>(null);
+  const [updateErrorDetail, setUpdateErrorDetail] = useState<string | null>(null);
   const [hasAvailableUpdate, setHasAvailableUpdate] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [serverToggling, setServerToggling] = useState(false);
@@ -108,18 +110,24 @@ export default function App() {
   const handleCheckUpdate = async () => {
     setCheckingUpdate(true);
     setUpdateStatus("Checking...");
+    setUpdateErrorDetail(null);
     try {
       const update = await check();
       if (update) {
+        setHasAvailableUpdate(true);
         setUpdateStatus(`Downloading v${update.version}...`);
         await update.downloadAndInstall();
         setUpdateStatus(`Restarting to v${update.version}...`);
         await relaunch();
       } else {
+        setHasAvailableUpdate(false);
         setUpdateStatus("Up to date");
       }
-    } catch {
-      setUpdateStatus("No release feed yet");
+    } catch (error) {
+      const { label, detail } = formatUpdateError(error);
+      console.warn("[updater] manual check failed:", detail);
+      setUpdateStatus(label);
+      setUpdateErrorDetail(detail);
     } finally {
       setCheckingUpdate(false);
     }
@@ -135,10 +143,14 @@ export default function App() {
         .then((update) => {
           if (update) {
             setHasAvailableUpdate(true);
+            setUpdateErrorDetail(null);
             setUpdateStatus(`Update v${update.version} available`);
           }
         })
-        .catch(() => {});
+        .catch((error) => {
+          const { detail } = formatUpdateError(error);
+          console.warn("[updater] startup check skipped:", detail);
+        });
     }, 2000);
 
     return () => window.clearTimeout(updateTimer);
@@ -873,6 +885,7 @@ export default function App() {
               <button
                 type="button"
                 disabled={checkingUpdate}
+                title={updateErrorDetail ?? undefined}
                 onClick={() => void handleCheckUpdate()}
                 className={`flex w-full items-center justify-between text-[11px] transition-colors disabled:opacity-50 ${
                   hasAvailableUpdate
