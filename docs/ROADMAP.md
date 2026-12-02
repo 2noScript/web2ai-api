@@ -41,8 +41,8 @@ Give each pet companion a distinct personality and unlock all configured gateway
 
 ### OpenAI Tool Calling
 
-- [x] Triển khai function tools do client cung cấp, JSON/SSE, session và test Rust/SDK/agent local theo [checklist](OPENAI_TOOL_CALLING_CHECKLIST.md).
-- [x] Hoàn tất nghiệm thu upstream thật và SDK regression: HTTP app 16/16 đạt, retry/latency đã đo; auth được kiểm chứng riêng khi bật API key. Xem [báo cáo kiểm thử](TOOL_CALLING_TEST_REPORT.md).
+- [x] Client function tools, JSON/SSE, sessions, and Rust/SDK/agent tests ([checklist](OPENAI_TOOL_CALLING_CHECKLIST.md)).
+- [x] Live HTTP 16/16 passed, latency/retries measured, auth verified separately ([test report](TOOL_CALLING_TEST_REPORT.md)).
 
 ### 2.1 Live Request Logs & Token/Latency Inspector
 Give developers real-time visibility into requests flowing through `http://localhost:8088`.
